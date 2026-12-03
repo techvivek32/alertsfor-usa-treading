@@ -899,6 +899,46 @@ async function marketRegime() {
   return _regime;
 }
 
+// Confluence veto thresholds for SHORTS. Single-stock options flow and headline
+// wording are both skewed bullish (calls out-trade puts; headlines say "gain",
+// "high", "record" more than "fall" or "cut"), so the long rule mirrored through
+// zero is not symmetric. Measured 2026-12-03 on the 44 names (vetoprobe.cjs):
+//   flow "bullish" (PCR < 0.8)  vetoes 32/44 shorts;  flow "bearish" (PCR > 1.15) vetoes 6/44 longs
+//   news "Bullish" (kw >= 2)    vetoes 25/44 shorts;  news "Bearish" (kw <= -2)   vetoes 3/44 longs
+//   together: 37/44 shorts (84%) against 9/44 longs (20%).
+// With PCR < 0.40 and keyword score >= 9 a short is vetoed exactly as often as a
+// long on that snapshot: flow 6/44, news 3/44, together 9/44 each side.
+// One snapshot: re-measure with vetoprobe.cjs before tuning these.
+const SHORT_VETO_PCR = 0.4;
+const SHORT_VETO_NEWS_SCORE = 9;
+
+// Options flow and news must not DISAGREE with the side. Returns the veto, the
+// score bonus (agreeing flow +8 / news +6, disagreeing -12 / -14) and a short
+// reason for the funnel log. Longs keep the original rule unchanged.
+function confluence(a, opt, news) {
+  const dir = a.side === "SHORT" ? -1 : 1;
+  const pcr = opt && opt.pcr != null ? opt.pcr : null;
+  let flowSign = 0, newsSign = 0;
+  if (dir > 0) {
+    flowSign = opt ? (opt.flowDir === "bullish" ? 1 : opt.flowDir === "bearish" ? -1 : 0) : 0;
+    newsSign = news ? (news.sentiment === "Bullish" ? 1 : news.sentiment === "Bearish" ? -1 : 0) : 0;
+  } else {
+    flowSign = pcr == null ? 0 : pcr < SHORT_VETO_PCR ? 1 : opt.flowDir === "bearish" ? -1 : 0;
+    // Claude's label is not word-count skewed, so it is taken as-is; the keyword
+    // engine (production) needs the stronger score.
+    const bullish = news && (news.engine === "claude" ? news.sentiment === "Bullish" : news.score >= SHORT_VETO_NEWS_SCORE);
+    newsSign = !news ? 0 : bullish ? 1 : news.sentiment === "Bearish" ? -1 : 0;
+  }
+  const flowVeto = flowSign !== 0 && flowSign !== dir;
+  const newsVeto = newsSign !== 0 && newsSign !== dir;
+  let conf = 0;
+  if (flowSign) conf += flowSign === dir ? 8 : -12;
+  if (newsSign) conf += newsSign === dir ? 6 : -14;
+  const why = [flowVeto ? "pcr" + pcr : "", newsVeto ? "news" + (news.engine === "claude" ? ":" + news.sentiment : (news.score > 0 ? "+" : "") + news.score) : ""]
+    .filter(Boolean).join(" ");
+  return { veto: flowVeto || newsVeto, conf, why };
+}
+
 // Scan the watchlist on BOTH sides, return qualifying setups ranked by score.
 // Longs and shorts compete on the same 0–100 score for the same slots.
 async function scanCandidates() {
@@ -947,10 +987,9 @@ async function scanCandidates() {
     .sort((a, b) => b.score - a.score)
     .slice(0, 8); // only enrich the top 8 (cheap)
 
-  // Confluence gate, mirrored: options flow and news must not DISAGREE with the
-  // side. Bearish flow/news vetoes a long (the CAT fix); bullish flow/news vetoes
-  // a short. The bonus flips sign with the side: agreeing flow +8 / news +6,
-  // disagreeing -12 / -14 (kept so finalScore stays informative in logs).
+  // Confluence gate (see confluence()): bearish flow/news vetoes a long (the CAT
+  // fix); only EXTREME bullish flow/news vetoes a short, because both inputs lean
+  // bullish for single stocks and the plain mirror vetoed 84% of shorts.
   await Promise.all(
     ranked.map(async (a) => {
       const [opt, news] = await Promise.all([
@@ -959,15 +998,11 @@ async function scanCandidates() {
       ]);
       a.options = opt;
       a.news = news;
-      const dir = a.side === "SHORT" ? -1 : 1;
-      const flowSign = opt ? (opt.flowDir === "bullish" ? 1 : opt.flowDir === "bearish" ? -1 : 0) : 0;
-      const newsSign = news ? (news.sentiment === "Bullish" ? 1 : news.sentiment === "Bearish" ? -1 : 0) : 0;
-      a.veto = (flowSign !== 0 && flowSign !== dir) || (newsSign !== 0 && newsSign !== dir);
-      let conf = 0;
-      if (flowSign) conf += flowSign === dir ? 8 : -12;
-      if (newsSign) conf += newsSign === dir ? 6 : -14;
-      a.confluence = conf;
-      a.finalScore = a.score + conf;
+      const c = confluence(a, opt, news);
+      a.veto = c.veto;
+      a.vetoWhy = c.why;
+      a.confluence = c.conf;
+      a.finalScore = a.score + c.conf;
     })
   );
 
@@ -979,7 +1014,9 @@ async function scanCandidates() {
   const regimeTag = !regime.checkedAt ? "unchecked" : regime.strong ? "strong-up" : regime.strongDown ? "strong-down" : "mixed";
   console.log(
     `scan funnel: ${alertsScanned} scanned → ${tech.length} passed tech gate (L:${passLong} S:${passShort}) → ` +
-    `top8 vetoed:${ranked.filter((a) => a.veto).length} → ${out.length} issued ` +
+    `top8 vetoed:${ranked.filter((a) => a.veto).length}` +
+    `${ranked.some((a) => a.veto) ? " (" + ranked.filter((a) => a.veto).map((a) => a.symbol + ":" + a.side[0] + " " + a.vetoWhy).join(", ") + ")" : ""}` +
+    ` → ${out.length} issued ` +
     `[${out.map((a) => a.symbol + ":" + a.side[0] + Math.round(a.finalScore)).join(", ")}] · SPY ${regimeTag} (display only)`
   );
   return out;
