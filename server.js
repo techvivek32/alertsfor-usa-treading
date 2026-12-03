@@ -906,11 +906,13 @@ async function marketRegime() {
 //   flow "bullish" (PCR < 0.8)  vetoes 32/44 shorts;  flow "bearish" (PCR > 1.15) vetoes 6/44 longs
 //   news "Bullish" (kw >= 2)    vetoes 25/44 shorts;  news "Bearish" (kw <= -2)   vetoes 3/44 longs
 //   together: 37/44 shorts (84%) against 9/44 longs (20%).
-// With PCR < 0.40 and keyword score >= 9 a short is vetoed exactly as often as a
-// long on that snapshot: flow 6/44, news 3/44, together 9/44 each side.
-// One snapshot: re-measure with vetoprobe.cjs before tuning these.
-const SHORT_VETO_PCR = 0.4;
-const SHORT_VETO_NEWS_SCORE = 9;
+// With PCR < 0.38 and keyword score >= 8 a short was vetoed as often as a long on
+// that snapshot: flow 6/44, news 3/44, together 9/44 each side. Both values sit
+// between observed names (PCR 0.34 | 0.42, score 7 | 9), so one headline or one
+// print does not flip the count. One pre-market snapshot on a down day, 95% band
+// roughly 4-14 of 44: re-measure intraday with tools/vetoprobe.cjs before tuning.
+const SHORT_VETO_PCR = 0.38;
+const SHORT_VETO_NEWS_SCORE = 8;
 
 // Options flow and news must not DISAGREE with the side. Returns the veto, the
 // score bonus (agreeing flow +8 / news +6, disagreeing -12 / -14) and a short
@@ -924,8 +926,9 @@ function confluence(a, opt, news) {
     newsSign = news ? (news.sentiment === "Bullish" ? 1 : news.sentiment === "Bearish" ? -1 : 0) : 0;
   } else {
     flowSign = pcr == null ? 0 : pcr < SHORT_VETO_PCR ? 1 : opt.flowDir === "bearish" ? -1 : 0;
-    // Claude's label is not word-count skewed, so it is taken as-is; the keyword
-    // engine (production) needs the stronger score.
+    // The keyword engine (production, ENABLE_CLAUDE=0) needs the stronger score.
+    // Claude's label is taken as-is; its bullish lean was never measured, so
+    // re-check the short veto rate before turning ENABLE_CLAUDE on.
     const bullish = news && (news.engine === "claude" ? news.sentiment === "Bullish" : news.score >= SHORT_VETO_NEWS_SCORE);
     newsSign = !news ? 0 : bullish ? 1 : news.sentiment === "Bearish" ? -1 : 0;
   }
@@ -988,8 +991,8 @@ async function scanCandidates() {
     .slice(0, 8); // only enrich the top 8 (cheap)
 
   // Confluence gate (see confluence()): bearish flow/news vetoes a long (the CAT
-  // fix); only EXTREME bullish flow/news vetoes a short, because both inputs lean
-  // bullish for single stocks and the plain mirror vetoed 84% of shorts.
+  // fix); only strongly bullish flow/news vetoes a short, because both inputs
+  // lean bullish for single stocks and the plain mirror vetoed 84% of shorts.
   await Promise.all(
     ranked.map(async (a) => {
       const [opt, news] = await Promise.all([
@@ -1010,7 +1013,11 @@ async function scanCandidates() {
   const passShort = tech.length - passLong;
   const out = ranked
     .filter((a) => !a.veto && a.finalScore >= MIN_SCORE) // confluence must keep it at/above the strict gate
-    .sort((a, b) => b.finalScore - a.finalScore);
+    // Rank on the technical score, the thing the backtest measured. The confluence
+    // bonus is lopsided (a long "agrees" whenever PCR < 0.8 or news is mildly
+    // bullish, which is most names; a short almost never does), so ranking on
+    // finalScore would hand scarce slots to weaker longs. It only breaks ties.
+    .sort((a, b) => b.score - a.score || b.finalScore - a.finalScore);
   const regimeTag = !regime.checkedAt ? "unchecked" : regime.strong ? "strong-up" : regime.strongDown ? "strong-down" : "mixed";
   console.log(
     `scan funnel: ${alertsScanned} scanned → ${tech.length} passed tech gate (L:${passLong} S:${passShort}) → ` +

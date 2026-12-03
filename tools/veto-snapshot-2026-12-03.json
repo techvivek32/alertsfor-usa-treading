@@ -1,0 +1,229 @@
+{
+ "note": "Options put/call ratio (nearest expiry, previous full session) and Finnhub keyword news score for the 44 watchlist names, read by tools/vetoprobe.cjs from the live engine code at 2026-12-03T12:36:01.516Z (07:36 ET, pre-market, SPY strong-down). newsAll entries are SYM:<first letter of sentiment><keyword score>; Bullish and Bearish both start with B, use the sign of the score.",
+ "at": "2026-12-03T12:36:01.516Z",
+ "engineSha1": "644d61bb8c578e78f9498443e01ebde974cbad11",
+ "symbols": [
+  {
+   "symbol": "AAPL",
+   "pcr": 0.8
+  },
+  {
+   "symbol": "MSFT",
+   "pcr": 0.55
+  },
+  {
+   "symbol": "NVDA",
+   "pcr": 0.53
+  },
+  {
+   "symbol": "TSLA",
+   "pcr": 0.78
+  },
+  {
+   "symbol": "AMZN",
+   "pcr": 0.54
+  },
+  {
+   "symbol": "GOOGL",
+   "pcr": 0.54
+  },
+  {
+   "symbol": "META",
+   "pcr": 0.52
+  },
+  {
+   "symbol": "AMD",
+   "pcr": 0.68
+  },
+  {
+   "symbol": "NFLX",
+   "pcr": 0.7
+  },
+  {
+   "symbol": "AVGO",
+   "pcr": 0.48
+  },
+  {
+   "symbol": "JPM",
+   "pcr": 0.85
+  },
+  {
+   "symbol": "BAC",
+   "pcr": 0.53
+  },
+  {
+   "symbol": "WFC",
+   "pcr": 1.32
+  },
+  {
+   "symbol": "GS",
+   "pcr": 0.21
+  },
+  {
+   "symbol": "V",
+   "pcr": 0.44
+  },
+  {
+   "symbol": "MA",
+   "pcr": 0.62
+  },
+  {
+   "symbol": "COIN",
+   "pcr": 0.67
+  },
+  {
+   "symbol": "MU",
+   "pcr": 0.61
+  },
+  {
+   "symbol": "PLTR",
+   "pcr": 0.48
+  },
+  {
+   "symbol": "SMCI",
+   "pcr": 0.86
+  },
+  {
+   "symbol": "UBER",
+   "pcr": 0.47
+  },
+  {
+   "symbol": "DIS",
+   "pcr": 0.67
+  },
+  {
+   "symbol": "BA",
+   "pcr": 0.49
+  },
+  {
+   "symbol": "CAT",
+   "pcr": 1.01
+  },
+  {
+   "symbol": "XOM",
+   "pcr": 0.78
+  },
+  {
+   "symbol": "CVX",
+   "pcr": 1.44
+  },
+  {
+   "symbol": "WMT",
+   "pcr": 0.34
+  },
+  {
+   "symbol": "COST",
+   "pcr": 1.34
+  },
+  {
+   "symbol": "HD",
+   "pcr": 0.15
+  },
+  {
+   "symbol": "NKE",
+   "pcr": 1.51
+  },
+  {
+   "symbol": "PYPL",
+   "pcr": 1.27
+  },
+  {
+   "symbol": "CRM",
+   "pcr": 1.15
+  },
+  {
+   "symbol": "ORCL",
+   "pcr": 0.76
+  },
+  {
+   "symbol": "ADBE",
+   "pcr": 0.68
+  },
+  {
+   "symbol": "INTC",
+   "pcr": 0.55
+  },
+  {
+   "symbol": "QCOM",
+   "pcr": 0.21
+  },
+  {
+   "symbol": "MRVL",
+   "pcr": 0.55
+  },
+  {
+   "symbol": "ARM",
+   "pcr": 0.52
+  },
+  {
+   "symbol": "CRWD",
+   "pcr": 0.33
+  },
+  {
+   "symbol": "PANW",
+   "pcr": 0.42
+  },
+  {
+   "symbol": "ABNB",
+   "pcr": 0.2
+  },
+  {
+   "symbol": "LLY",
+   "pcr": 1.37
+  },
+  {
+   "symbol": "UNH",
+   "pcr": 0.56
+  },
+  {
+   "symbol": "F",
+   "pcr": 0.84
+  }
+ ],
+ "newsAll": [
+  "AAPL:B5",
+  "MSFT:B2",
+  "NVDA:B2",
+  "TSLA:N-1",
+  "AMZN:N1",
+  "GOOGL:N1",
+  "META:N0",
+  "AMD:B3",
+  "NFLX:B9",
+  "AVGO:B5",
+  "JPM:B2",
+  "BAC:B4",
+  "WFC:N0",
+  "GS:B4",
+  "V:B2",
+  "MA:B6",
+  "COIN:B3",
+  "MU:N-1",
+  "PLTR:B4",
+  "SMCI:N0",
+  "UBER:N1",
+  "DIS:B9",
+  "BA:N0",
+  "CAT:N1",
+  "XOM:B6",
+  "CVX:B7",
+  "WMT:N1",
+  "COST:B3",
+  "HD:N1",
+  "NKE:N-1",
+  "PYPL:N1",
+  "CRM:B-3",
+  "ORCL:N1",
+  "ADBE:B5",
+  "INTC:B-3",
+  "QCOM:B2",
+  "MRVL:B4",
+  "ARM:B11",
+  "CRWD:B4",
+  "PANW:B2",
+  "ABNB:B5",
+  "LLY:B7",
+  "UNH:N1",
+  "F:B-5"
+ ]
+}
