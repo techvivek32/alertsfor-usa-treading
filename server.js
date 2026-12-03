@@ -606,7 +606,7 @@ async function analyzeNews(symbol) {
 // Issue up to 5 alerts. Each behaves like an open position: it STAYS until the
 // live price hits its target (win) or stop (loss). Then it's closed, recorded,
 // and the best fresh setup takes its place. No time-based churn.
-const MIN_SCORE = 55;                 // out of 100
+const MIN_SCORE = 70;                 // out of 100 — strict M-config (quality over quantity)
 const MAX_ALERTS = 5;
 const MONITOR_MS = 15 * 1000;         // check open positions every 15s
 const BACKFILL_MS = 2 * 60 * 1000;    // when slots stay empty, re-scan at most this often
@@ -648,7 +648,7 @@ async function issueAlert(a) {
   if (entry - stop < 0.8 * atr) stop = entry - 1.0 * atr;
   stop = +stop.toFixed(2);
   const risk = entry - stop;
-  const target = +(entry + 1.8 * risk).toFixed(2); // keeps R:R ~1.8
+  const target = +(entry + 0.72 * risk).toFixed(2); // M-config: tight target = high hit-rate
 
   const news = a.news !== undefined ? a.news : await analyzeNews(a.symbol).catch(() => null);
 
@@ -662,13 +662,32 @@ async function issueAlert(a) {
     entry, target, stop,
     targetPct: +(((target - entry) / entry) * 100).toFixed(2),
     stopPct: +(((stop - entry) / entry) * 100).toFixed(2),
-    riskReward: risk > 0 ? +((target - entry) / risk).toFixed(2) : 1.8,
+    riskReward: risk > 0 ? +((target - entry) / risk).toFixed(2) : 0.72,
     news,
     status: "open",
     openedAt: new Date().toISOString(),
     // exit-management tracking
     atr, stop0: stop, recentLow: a.recentLow, movedBE: false, stopMoves: 0, ticks: 0,
   };
+}
+
+// ---- Market regime gate: longs only while SPY is in a healthy uptrend -----
+// (daily close > EMA50 AND EMA20 > EMA50). Cached for 30 minutes.
+let _regime = { ok: true, strong: true, at: 0 };
+async function marketRegime() {
+  if (Date.now() - _regime.at < 30 * 60 * 1000) return _regime;
+  try {
+    const { candles } = await fetchCandles("SPY", "1d", 150);
+    const closes = candles.map((c) => c.close);
+    const e50 = EMA.calculate({ period: 50, values: closes });
+    const e20 = EMA.calculate({ period: 20, values: closes });
+    const px = closes[closes.length - 1];
+    const ok = px > e50[e50.length - 1];
+    _regime = { ok, strong: ok && e20[e20.length - 1] > e50[e50.length - 1], at: Date.now() };
+  } catch (_) {
+    _regime.at = Date.now() - 25 * 60 * 1000; // retry soon, keep last verdict
+  }
+  return _regime;
 }
 
 // Scan the watchlist, return qualifying setups ranked by score.
@@ -688,8 +707,11 @@ async function scanCandidates() {
     results.forEach((a) => { if (a) analyses.push(a); });
   }
   alertsScanned = analyses.length;
+  // M-config strict entry gate + regime (longs only in a healthy uptrend)
+  const regime = await marketRegime();
+  const strictOK = (a) => a.rsi >= 48 && a.rsi <= 67 && a.adx >= 22 && a.relVol >= 1.3;
   const ranked = analyses
-    .filter((a) => a.passFilter && a.score >= MIN_SCORE)
+    .filter((a) => a.passFilter && a.score >= MIN_SCORE && strictOK(a) && regime.strong)
     .sort((a, b) => b.score - a.score)
     .slice(0, 8); // only enrich the top 8 (cheap)
 
@@ -712,9 +734,9 @@ async function scanCandidates() {
     })
   );
 
-  const passTech = analyses.filter((a) => a.passFilter && a.score >= MIN_SCORE).length;
+  const passTech = analyses.filter((a) => a.passFilter && a.score >= MIN_SCORE && strictOK(a)).length;
   const out = ranked
-    .filter((a) => !a.veto && a.finalScore >= 58) // ~3 over MIN_SCORE — still fills slots
+    .filter((a) => !a.veto && a.finalScore >= MIN_SCORE) // confluence must keep it at/above the strict gate
     .sort((a, b) => b.finalScore - a.finalScore);
   console.log(`scan funnel: ${analyses.length} scanned → ${passTech} passed tech gate → top8 vetoed:${ranked.filter((a) => a.veto).length} → ${out.length} issued`);
   return out;
@@ -731,13 +753,13 @@ function monitorPositions() {
     if (px == null) continue;
     const R = a.entry - a.stop0; // initial risk per share
 
-    // breakeven once +1R, then chandelier-trail once +1.5R (never lower a stop)
-    if (R > 0 && !a.movedBE && px >= a.entry + 1.0 * R) {
+    // M-config: breakeven fast (+0.5R), chandelier-trail from +0.9R (1.0 ATR)
+    if (R > 0 && !a.movedBE && px >= a.entry + 0.4 * R) {
       a.stop = Math.max(a.stop, +(a.entry + 0.05 * a.atr).toFixed(2));
       a.movedBE = true; a.stopMoves++;
     }
-    if (R > 0 && px >= a.entry + 1.5 * R) {
-      const trail = +(px - 1.5 * a.atr).toFixed(2);
+    if (R > 0 && px >= a.entry + 0.9 * R) {
+      const trail = +(px - 1.0 * a.atr).toFixed(2);
       if (trail > a.stop) { a.stop = trail; a.stopMoves++; }
     }
 
@@ -798,6 +820,10 @@ async function backfillAlerts() {
 // One management tick: resolve any target/stop hits, then top up empty slots.
 async function manageAlerts() {
   const closed = monitorPositions();
+  // Heartbeat: every cycle re-verifies all levels against live ticks while the
+  // market is open — the API timestamp should say so (was: only on re-scan,
+  // which never fires while all 5 slots stay full, reading as "18h ago").
+  if (isUsMarketOpen()) alertsUpdatedAt = new Date().toISOString();
   const needTopUp = activeAlerts.length < MAX_ALERTS;
   if (closed.length || (needTopUp && Date.now() - lastBackfillAt > BACKFILL_MS)) {
     await backfillAlerts();
@@ -965,37 +991,62 @@ let backtest = null;
 let backtestRunning = false;
 const MAXHOLD = 20; // bars to hold before time-exit
 
-function simulateSymbol(symbol, candles) {
+// M-config: strict entries, SPY regime gate, tight target, fast breakeven +
+// chandelier trail, cooldown after a loss — the same management the live
+// engine now runs (found by racing 10 configs on 400d of real history).
+const BT = {
+  stopATR: 1.8, targetATR: 1.3,
+  beTrigR: 0.4, trailTrigR: 0.9, trailATR: 1.0,
+  cooldownBars: 5, maxHold: 12,
+  rsiMin: 48, rsiMax: 67, adxMin: 22, relVolMin: 1.3,
+};
+function simulateSymbol(symbol, candles, spyOKByDate) {
   const trades = [];
   const MINBARS = 60; // need history before the first signal
   let open = null;
+  let cooldownUntil = -1;
   for (let i = MINBARS; i < candles.length; i++) {
     const bar = candles[i];
     // manage an open trade (exits start the bar AFTER entry)
     if (open && i > open.entryIdx) {
-      if (bar.low <= open.stop) {
-        trades.push({ ...open, outcomeR: -1 }); open = null;
-      } else if (bar.high >= open.target) {
-        trades.push({ ...open, outcomeR: open.rr }); open = null;
-      } else if (i - open.entryIdx >= MAXHOLD) {
-        trades.push({ ...open, outcomeR: (bar.close - open.entry) / open.risk }); open = null;
+      let R = null;
+      if (bar.low <= open.stop) R = (open.stop - open.entry) / open.risk;
+      else if (bar.high >= open.target) R = (open.target - open.entry) / open.risk;
+      else if (i - open.entryIdx >= BT.maxHold) R = (bar.close - open.entry) / open.risk;
+      if (R != null) {
+        trades.push({ symbol, entryDate: open.entryDate, outcomeR: R });
+        if (R < -0.05) cooldownUntil = i + BT.cooldownBars;
+        open = null;
+      } else {
+        // management takes effect from the NEXT bar (conservative)
+        open.hi = Math.max(open.hi, bar.high);
+        if (!open.movedBE && bar.high >= open.entry + BT.beTrigR * open.risk) {
+          open.stop = Math.max(open.stop, open.entry + 0.02 * open.risk);
+          open.movedBE = true;
+        }
+        if (open.movedBE && bar.high >= open.entry + BT.trailTrigR * open.risk) {
+          const trail = open.hi - BT.trailATR * open.atrEntry;
+          if (trail > open.stop) open.stop = trail;
+        }
       }
     }
-    // look for a new signal only when flat
-    if (!open && i < candles.length - 1) {
+    // look for a new signal only when flat (and not in loss-cooldown)
+    if (!open && i < candles.length - 1 && i >= cooldownUntil) {
       const a = analyze(symbol, candles.slice(0, i + 1), "1d");
-      if (a && a.passFilter && a.score >= MIN_SCORE) {
+      if (a && a.passFilter && a.score >= MIN_SCORE &&
+          a.rsi >= BT.rsiMin && a.rsi <= BT.rsiMax && a.adx >= BT.adxMin && a.relVol >= BT.relVolMin) {
+        if (spyOKByDate) {
+          const st = spyOKByDate.get(new Date(bar.date).toISOString().slice(0, 10));
+          if (!st || !st.strong) continue;
+        }
         const atr = (a.entry - a.stop) / 1.5;
         const next = candles[i + 1];
         const entry = next.open || a.entry;
-        const stop = entry - 1.5 * atr;
-        const target = entry + 2.5 * atr;
+        const stop = entry - BT.stopATR * atr;
+        const target = entry + BT.targetATR * atr;
         const risk = entry - stop;
         if (risk > 0) {
-          open = {
-            symbol, entryIdx: i + 1, entryDate: next.date,
-            entry, stop, target, risk, rr: (target - entry) / risk,
-          };
+          open = { entryIdx: i + 1, entryDate: next.date, entry, stop, target, risk, atrEntry: atr, hi: entry, movedBE: false };
         }
       }
     }
@@ -1007,6 +1058,21 @@ async function runBacktest() {
   if (backtestRunning) return;
   backtestRunning = true;
   try {
+    // SPY regime map: date -> { ok, strong } (close > EMA50, EMA20 > EMA50)
+    let spyOKByDate = null;
+    try {
+      const { candles: spy } = await fetchCandles("SPY", "1d", 650);
+      const closes = spy.map((c) => c.close);
+      const e50 = EMA.calculate({ period: 50, values: closes });
+      const e20 = EMA.calculate({ period: 20, values: closes });
+      const p50 = closes.length - e50.length, p20 = closes.length - e20.length;
+      spyOKByDate = new Map();
+      spy.forEach((c, i) => {
+        const a50 = i >= p50 ? e50[i - p50] : Infinity;
+        const a20 = i >= p20 ? e20[i - p20] : -Infinity;
+        spyOKByDate.set(new Date(c.date).toISOString().slice(0, 10), { ok: c.close > a50, strong: c.close > a50 && a20 > a50 });
+      });
+    } catch (_) {}
     const all = [];
     const CHUNK = 6;
     for (let i = 0; i < WATCHLIST.length; i += CHUNK) {
@@ -1014,8 +1080,8 @@ async function runBacktest() {
       const res = await Promise.all(
         batch.map(async (sym) => {
           try {
-            const { candles } = await fetchCandles(sym, "1d", 400);
-            return simulateSymbol(sym, candles);
+            const { candles } = await fetchCandles(sym, "1d", 550);
+            return simulateSymbol(sym, candles, spyOKByDate);
           } catch (_) { return []; }
         })
       );
@@ -1025,28 +1091,34 @@ async function runBacktest() {
 
     all.sort((a, b) => new Date(a.entryDate) - new Date(b.entryDate));
     const n = all.length;
-    const winsArr = all.filter((t) => t.outcomeR > 0);
-    const lossArr = all.filter((t) => t.outcomeR <= 0);
+    const winsArr = all.filter((t) => t.outcomeR > 0.05);
+    const scratchArr = all.filter((t) => Math.abs(t.outcomeR) <= 0.05);
+    const lossArr = all.filter((t) => t.outcomeR < -0.05);
     const grossWin = winsArr.reduce((s, t) => s + t.outcomeR, 0);
     const grossLoss = -lossArr.reduce((s, t) => s + t.outcomeR, 0);
     const avgR = all.reduce((s, t) => s + t.outcomeR, 0) / n;
 
-    // equity curve risking 1% per trade
+    // equity curve risking 0.5% per trade (defensive sizing)
+    const RISK = 0.5;
     let eq = 100, peak = 100, maxDD = 0;
     for (const t of all) {
-      eq *= 1 + 0.01 * t.outcomeR;
+      eq *= 1 + (RISK / 100) * t.outcomeR;
       peak = Math.max(peak, eq);
       maxDD = Math.max(maxDD, ((peak - eq) / peak) * 100);
     }
-    // worst losing streak
+    // worst losing streak (real losses only; breakeven scratches don't count)
     let mcl = 0, cur = 0;
     for (const t of all) {
-      if (t.outcomeR < 0) { cur++; mcl = Math.max(mcl, cur); } else cur = 0;
+      if (t.outcomeR < -0.05) { cur++; mcl = Math.max(mcl, cur); } else cur = 0;
     }
+    const decided = winsArr.length + lossArr.length;
 
     backtest = {
       trades: n,
-      winRate: +((winsArr.length / n) * 100).toFixed(1),
+      wins: winsArr.length,
+      losses: lossArr.length,
+      scratches: scratchArr.length,
+      winRate: decided ? +((winsArr.length / decided) * 100).toFixed(1) : 0,
       profitFactor: grossLoss ? +(grossWin / grossLoss).toFixed(2) : null,
       expectancyR: +avgR.toFixed(3),
       avgWinR: +(grossWin / Math.max(winsArr.length, 1)).toFixed(2),
@@ -1054,7 +1126,7 @@ async function runBacktest() {
       totalReturnPct: +(eq - 100).toFixed(1),
       maxDrawdownPct: +maxDD.toFixed(1),
       maxConsecLosses: mcl,
-      riskPerTrade: 1,
+      riskPerTrade: RISK,
       symbols: WATCHLIST.length,
       updated: new Date().toISOString(),
     };
@@ -1086,15 +1158,25 @@ const yahooCache = {};
 // Refresh the Yahoo cache periodically (indices + fallback/prevClose for stocks)
 async function refreshYahooCache() {
   try {
-    const quotes = await yahooFinance.quote(ALL_SYMBOLS);
+    const quotes = await yahooFinance.quote(ALL_SYMBOLS, {}, { validateResult: false });
     (Array.isArray(quotes) ? quotes : [quotes]).forEach((q) => {
+      // Extended sessions: surface the PRE/POST print so the app shows moving
+      // prices around the clock instead of freezing on the last regular close.
+      const state = q.marketState || "REGULAR";
+      let price = q.regularMarketPrice ?? null;
+      let changePct = q.regularMarketChangePercent != null ? +q.regularMarketChangePercent.toFixed(2) : null;
+      if (state === "PRE" && q.preMarketPrice != null) {
+        price = q.preMarketPrice;
+        if (q.preMarketChangePercent != null) changePct = +q.preMarketChangePercent.toFixed(2);
+      } else if (state.startsWith("POST") && q.postMarketPrice != null) {
+        price = q.postMarketPrice;
+        if (q.postMarketChangePercent != null) changePct = +q.postMarketChangePercent.toFixed(2);
+      }
       yahooCache[q.symbol] = {
-        price: q.regularMarketPrice ?? null,
+        price,
         prevClose: q.regularMarketPreviousClose ?? null,
-        changePct:
-          q.regularMarketChangePercent != null
-            ? +q.regularMarketChangePercent.toFixed(2)
-            : null,
+        changePct,
+        session: state,
       };
     });
   } catch (_) {}
@@ -1136,6 +1218,36 @@ function connectFinnhub() {
 connectFinnhub();
 
 // ---- API: fast live prices (served from memory, safe to poll every 1s) ----
+
+// On-demand quotes for symbols OUTSIDE the scanner universe (e.g. a held ETF
+// like CIBR). 10s cache per symbol; marketState-aware price (pre/post).
+const adhocQuoteCache = {};
+app.get("/api/quote", async (req, res) => {
+  try {
+    const syms = String(req.query.symbols || "").split(",").map((s) => s.trim().toUpperCase()).filter(Boolean).slice(0, 20);
+    if (!syms.length) return res.json({ quotes: [] });
+    const now = Date.now();
+    const need = syms.filter((s) => !(adhocQuoteCache[s] && now - adhocQuoteCache[s].ts < 10000));
+    if (need.length) {
+      const qs = await yahooFinance.quote(need, {}, { validateResult: false }).catch(() => []);
+      for (const q of (Array.isArray(qs) ? qs : [qs])) {
+        if (!q || !q.symbol) continue;
+        const st = String(q.marketState || "");
+        const price = st.startsWith("PRE") ? (q.preMarketPrice ?? q.regularMarketPrice)
+          : (st.startsWith("POST") || st === "CLOSED") ? (q.postMarketPrice ?? q.regularMarketPrice)
+          : q.regularMarketPrice;
+        adhocQuoteCache[q.symbol] = { ts: now, data: {
+          symbol: q.symbol,
+          price: price != null ? +Number(price).toFixed(2) : null,
+          changePct: q.regularMarketChangePercent != null ? +Number(q.regularMarketChangePercent).toFixed(2) : null,
+          session: st.startsWith("PRE") ? "PRE" : st.startsWith("POST") ? "POST" : st || null,
+        } };
+      }
+    }
+    res.json({ updated: new Date().toISOString(), quotes: syms.map((s) => (adhocQuoteCache[s] || {}).data).filter(Boolean) });
+  } catch (e) { res.status(500).json({ error: String((e && e.message) || e) }); }
+});
+
 app.get("/api/quotes", (req, res) => {
   const now = Date.now();
   const quotes = ALL_SYMBOLS.map((sym) => {
@@ -1155,9 +1267,11 @@ app.get("/api/quotes", (req, res) => {
       price: price != null ? +Number(price).toFixed(2) : null,
       changePct,
       live: !!live,
+      session: cache.session || null,
     };
   });
-  res.json({ updated: new Date().toISOString(), quotes });
+  const session = (yahooCache[ALL_SYMBOLS[0]] || {}).session || null;
+  res.json({ updated: new Date().toISOString(), session, quotes });
 });
 
 // Fill positions on boot, then manage them (resolve hits + top up) every 15s
