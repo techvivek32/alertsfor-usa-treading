@@ -97,7 +97,7 @@ async function fetchCandles(symbol, interval = "15m", days = 7) {
   return { candles: q, timeframe: "1d" };
 }
 
-// Build a buy-signal analysis for one symbol
+// Build a LONG (buy) analysis for one symbol. analyzeShort() below is its block-for-block mirror; change a weight here and change it there too, then re-measure.
 function analyze(symbol, candles, timeframe) {
   const closes = candles.map((c) => c.close);
   const highs = candles.map((c) => c.high);
@@ -229,6 +229,7 @@ function analyze(symbol, candles, timeframe) {
 
   return {
     symbol,
+    side: "LONG",
     timeframe,
     price: +price.toFixed(2),
     rsi: +rsi.toFixed(1),
@@ -252,6 +253,167 @@ function analyze(symbol, candles, timeframe) {
     riskReward,
     targetPct: +(((target - entry) / entry) * 100).toFixed(2),
     stopPct: +(((stop - entry) / entry) * 100).toFixed(2),
+    recentHigh: +recentHigh.toFixed(2),
+    recentLow: +recentLow.toFixed(2),
+  };
+}
+
+// Mirror of analyze() for the SHORT side — same blocks, same weights, every
+// comparison reflected (RSI through 50, price vs the 20-bar LOW instead of the
+// HIGH, falling instead of rising). It is the exact scorer the 550d × 44-symbol
+// backtest measured (strict M-config, short only, no gate: 94 trades, win 68.9%,
+// PF 1.58, +0.145R, maxDD 2.2% — on only 41 strong-down days, so promising,
+// not proven). Keep it block-for-block in step with analyze(): a weight changed
+// on one side only is a different, unmeasured strategy.
+function analyzeShort(symbol, candles, timeframe) {
+  const closes = candles.map((c) => c.close);
+  const highs = candles.map((c) => c.high);
+  const lows = candles.map((c) => c.low);
+  const vols = candles.map((c) => c.volume || 0);
+  const n = closes.length;
+  if (n < 30) return null;
+
+  const price = closes[n - 1];
+
+  // ---- Indicators (identical to analyze) ----
+  const last = (a) => a[a.length - 1];
+  const ema9arr = EMA.calculate({ period: 9, values: closes });
+  const ema21arr = EMA.calculate({ period: 21, values: closes });
+  const ema50arr = EMA.calculate({ period: 50, values: closes });
+  const rsiArr = RSI.calculate({ period: 14, values: closes });
+  const atrArr = ATR.calculate({ period: 14, high: highs, low: lows, close: closes });
+  const macdArr = MACD.calculate({
+    values: closes, fastPeriod: 12, slowPeriod: 26, signalPeriod: 9,
+    SimpleMAOscillator: false, SimpleMASignalLine: false,
+  });
+  const adxArr = ADX.calculate({ high: highs, low: lows, close: closes, period: 14 });
+
+  const ema9 = last(ema9arr), ema21 = last(ema21arr), ema50 = last(ema50arr) || ema21;
+  const rsi = last(rsiArr);
+  const atr = last(atrArr) || price * 0.01;
+  const macd = last(macdArr) || { MACD: 0, signal: 0, histogram: 0 };
+  const macdPrev = macdArr[macdArr.length - 2] || macd;
+  const adx = last(adxArr) || { adx: 0, pdi: 0, mdi: 0 };
+
+  const recent = candles.slice(-20);
+  const recentHigh = Math.max(...recent.map((c) => c.high));
+  const recentLow = Math.min(...recent.map((c) => c.low));
+  const avg = (arr) => (arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0);
+  const completedVols = vols.slice(0, -1).filter((v) => v > 0);
+  const recentAvgVol = avg(completedVols.slice(-3));
+  const baseAvgVol = avg(completedVols.slice(-11, -3));
+  const relVol = baseAvgVol ? recentAvgVol / baseAvgVol : 0;
+  const atrPct = (atr / price) * 100;
+
+  // ---- Entry-quality signals, reflected: fresh DOWNWARD momentum on completed bars ----
+  const ema9_prev = ema9arr[ema9arr.length - 2] ?? ema9;
+  const lastBar = candles[n - 2] || candles[n - 1];
+  const closeWeak = (lastBar.high - lastBar.close) / Math.max(lastBar.high - lastBar.low, 1e-9); // closed near the LOW
+  const prevClose = lastBar.close, prevHigh = lastBar.high, prevLow = lastBar.low;
+  const cc = closes.slice(0, -1); const L = cc.length - 1;
+  const extPct = ((ema9 - price) / ema9) * 100;      // distance BELOW the fast EMA, %
+  const m1 = L >= 1 && cc[L] < cc[L - 1];             // last completed close falling
+  const m2 = price < ema9 && ema9 < ema9_prev;        // price below a FALLING fast EMA
+  const m3 = closeWeak >= 0.5;                        // last bar closed in lower half
+  const freshOK = (m1 + m2 + m3) >= 2;
+
+  const breakdown = {};
+  const reasons = [];
+  let score = 0;
+
+  // 1) TREND (max 30) — the EMA stack pointing DOWN
+  let trend = 0;
+  if (ema9 < ema21) trend += 10;
+  if (price < ema50 && ema21 < ema50) trend += 6;
+  if (macd.MACD < macd.signal) trend += 8;
+  if (adx.adx >= 20 && adx.mdi > adx.pdi) trend += 6;
+  trend = Math.min(trend, 30);
+  breakdown.trend = trend; score += trend;
+  if (trend >= 22) reasons.push(`Strong downtrend (ADX ${adx.adx.toFixed(0)})`);
+  else if (ema9 < ema21) reasons.push("Downtrend forming");
+
+  // 2) MOMENTUM (max 20) — the long RSI bands reflected through 50
+  let mom = 0;
+  if (rsi >= 35 && rsi <= 48) mom += 12;      // 52–65 reflected: healthy, room to fall
+  else if (rsi >= 30 && rsi < 35) mom += 6;   // 65–70 reflected: getting washed out
+  else if (rsi > 48 && rsi <= 58) mom += 6;   // 42–52 reflected
+  // rsi < 30 -> 0 (oversold)
+  if (macd.histogram < (macdPrev.histogram ?? 0)) mom += 8;  // momentum falling
+  mom = Math.min(mom, 20);
+  breakdown.momentum = mom; score += mom;
+  if (mom >= 14) reasons.push(`Momentum falling (RSI ${rsi.toFixed(0)})`);
+  else if (rsi < 28) reasons.push(`Oversold caution (RSI ${rsi.toFixed(0)})`);
+
+  // 3) VOLUME (max 20) — side-less, identical to analyze
+  let vol = 0;
+  if (relVol >= 2) vol = 20;
+  else if (relVol >= 1.5) vol = 15;
+  else if (relVol >= 1.2) vol = 10;
+  else if (relVol >= 1.0) vol = 5;
+  breakdown.volume = vol; score += vol;
+  if (vol >= 10) reasons.push(`Volume ${relVol.toFixed(1)}x average`);
+
+  // 4) BREAKDOWN (max 15) — a CONTROLLED break of the 20-bar low, not an extended chase
+  let brk = 0;
+  if (price <= recentLow * 1.005 && price >= recentLow * 0.998) brk = 15; // poised at the low
+  else if (price <= recentLow * 1.015 && price > recentLow * 1.005) brk = 10; // coiling above
+  else if (price < recentLow * 0.995) brk = 4; // already extended (anti-chase gate handles worst)
+  if (price <= recentLow && relVol < 1.2) brk = Math.min(brk, 6); // breakdown needs participation
+  breakdown.breakout = brk; score += brk;
+  if (brk >= 10) reasons.push("Breaking down");
+
+  // 5) VOLATILITY QUALITY (max 15) — identical to analyze
+  let vq = 0;
+  if (atrPct >= 0.4 && atrPct <= 4) vq = 15;
+  else if (atrPct > 0.25 && atrPct < 0.4) vq = 7;
+  else if (atrPct > 4 && atrPct <= 7) vq = 7;
+  breakdown.volatility = vq; score += vq;
+
+  if (freshOK) { score += 5; reasons.push("Fresh downward momentum"); }
+
+  score = Math.round(score);
+
+  // ---- Noise / liquidity / anti-chase filter, reflected ----
+  const MIN_ATR_PCT = 0.3;
+  const tooQuiet = atrPct < MIN_ATR_PCT;
+  const liquid = completedVols.length >= 5;
+  // over-extended = too far BELOW EMA9 (ATR-scaled), oversold, or chasing the low
+  const extended = extPct > 1.5 * atrPct || rsi < 30 || price < recentLow * 0.995;
+  const passFilter = !tooQuiet && liquid && !extended && freshOK;
+
+  // ---- Entry / Target / Stop (analysis level; issueAlert refines them) ----
+  const entry = price;
+  const stop = +(entry + 1.5 * atr).toFixed(2);
+  const target = +(entry - 2.5 * atr).toFixed(2);
+  const riskReward = ((entry - target) / (stop - entry)).toFixed(2);
+
+  return {
+    symbol,
+    side: "SHORT",
+    timeframe,
+    price: +price.toFixed(2),
+    rsi: +rsi.toFixed(1),
+    adx: +adx.adx.toFixed(0),
+    relVol: +relVol.toFixed(2),
+    atrPct: +atrPct.toFixed(2),
+    score,
+    breakdown,
+    reasons,
+    passFilter,
+    extended,
+    freshOK,
+    extPct: +extPct.toFixed(2),
+    atr: +atr.toFixed(4),
+    prevClose: +prevClose.toFixed(2),
+    prevHigh: +prevHigh.toFixed(2),
+    prevLow: +prevLow.toFixed(2),
+    ema9: +ema9.toFixed(2),
+    entry: +entry.toFixed(2),
+    target,
+    stop,
+    riskReward,
+    targetPct: +(((target - entry) / entry) * 100).toFixed(2),   // negative for a short
+    stopPct: +(((stop - entry) / entry) * 100).toFixed(2),       // positive for a short
     recentHigh: +recentHigh.toFixed(2),
     recentLow: +recentLow.toFixed(2),
   };
@@ -388,8 +550,10 @@ async function analyzeOptions(symbol, refPrice) {
   };
 }
 
-// Cache options per symbol ~90s so the alert confluence gate and the F&O engine
-// share one fetch instead of hammering Yahoo.
+// Cache options per symbol ~90s. Used by the stock alerts' confluence gate in
+// scanCandidates() (top 8 only → ≤8 symbols × ≤2 Yahoo HTTP calls per backfill, and a
+// backfill runs at most every BACKFILL_MS=120s > 90s TTL, so each is a cold fetch; zero
+// calls while all 5 slots are full) and, only when FNO_RADAR=1, by the F&O radar.
 const _optCache = {};
 async function getOptions(symbol, price) {
   const c = _optCache[symbol];
@@ -527,30 +691,40 @@ async function claudeSentiment(symbol, headlines) {
   return o && o.sentiment ? { sentiment: o.sentiment, reason: o.reason || "" } : null;
 }
 
-// Synthesis: Claude weighs ALL candidates and picks the single best trade.
+// Synthesis: Claude weighs ALL candidates (longs and shorts) and picks the single
+// best trade. No-op in production (ENABLE_CLAUDE=0, no API key) but the prompt
+// must still describe each side correctly for when it is on.
 async function claudeBestTrade(candidates) {
   if (!candidates || !candidates.length) return null;
+  const sp = (v) => (v > 0 ? "+" : "") + v + "%"; // sign-correct on both sides
   const lines = candidates.map((a) => {
     const o = a.options, n = a.news;
-    let s = `${a.symbol}: score ${a.score}/100, RSI ${a.rsi}, ADX ${a.adx}, vol ${a.relVol}x, move ${a.atrPct}%. ` +
-      `Entry ${a.entry}, target ${a.target} (+${a.targetPct}%), stop ${a.stop} (${a.stopPct}%), R:R 1:${a.riskReward}. ` +
+    const side = a.side === "SHORT" ? "SHORT" : "LONG";
+    let s = `${a.symbol} [${side}]: score ${a.score}/100, RSI ${a.rsi}, ADX ${a.adx}, vol ${a.relVol}x, move ${a.atrPct}%. ` +
+      `Entry ${a.entry}, target ${a.target} (${sp(a.targetPct)}), stop ${a.stop} (${sp(a.stopPct)}), R:R 1:${a.riskReward}. ` +
       `Signals: ${a.reasons.join("; ")}.`;
-    if (o) s += ` Options flow: ${o.flow} (PCR ${o.pcr})` +
-      (o.suggestion ? `, suggested ${o.suggestion.expiry} $${o.suggestion.strike} CALL @$${o.suggestion.premium} IV ${o.suggestion.iv}%.` : ".");
+    if (o) {
+      // the matching contract for the side: a CALL rides a long, a PUT rides a short
+      const c = side === "SHORT" ? (o.makePut && o.makePut()) : (o.makeCall && o.makeCall());
+      s += ` Options flow: ${o.flow} (PCR ${o.pcr})` +
+        (c ? `, suggested ${c.expiry} $${c.strike} ${c.type} @$${c.premium} IV ${c.iv}%.` : ".");
+    }
     if (n) s += ` News: ${n.sentiment}${n.reason ? ` (${n.reason})` : ""}.`;
     return s;
   }).join("\n");
 
   const prompt =
     `You are an expert US-equity swing trader. Below are today's strongest technical setups, ` +
-    `each with its options flow and the latest news sentiment:\n\n${lines}\n\n` +
+    `each tagged [LONG] (buy the stock) or [SHORT] (sell it short), with options flow and the latest news sentiment:\n\n${lines}\n\n` +
     `Weigh technical strength, options flow, news, and risk:reward, then pick the SINGLE best trade ` +
-    `to take right now. Output ONLY one JSON object and nothing else:\n` +
-    `{"pick":"<SYMBOL>","confidence":"High|Medium|Low","thesis":"<2-3 short sentences on why this is the best trade>",` +
-    `"action":"<concrete: buy the stock at entry, or buy which specific option>","risk":"<the single biggest risk, one sentence>"}`;
+    `to take right now, respecting each setup's side. Output ONLY one JSON object and nothing else:\n` +
+    `{"pick":"<SYMBOL>","side":"LONG|SHORT","confidence":"High|Medium|Low","thesis":"<2-3 short sentences on why this is the best trade>",` +
+    `"action":"<concrete: buy the stock at entry, or sell it short at entry, or buy which specific option (a CALL for a LONG, a PUT for a SHORT)>","risk":"<the single biggest risk, one sentence>"}`;
 
   const o = await claudeJSON(prompt, { apiModel: BEST_MODEL, cliModel: null, maxTokens: 600, timeoutMs: 45000 });
-  return o && o.pick ? o : null;
+  if (!o || !o.pick) return null;
+  const picked = candidates.find((c) => c.symbol === o.pick);
+  return { ...o, side: picked ? picked.side : o.side }; // the engine's side wins over the model's
 }
 
 async function analyzeNews(symbol) {
@@ -628,52 +802,81 @@ function currentPrice(symbol) {
   return c && c.price != null ? c.price : null;
 }
 
-// Build a fresh alert/position from an analysis. Better entry timing (don't chase,
-// shift toward a small pullback), structure-aware stop, dynamic target.
+// Build a fresh alert/position from an analysis (either side). Better entry
+// timing (don't chase, shift toward a small pullback), structure-aware stop
+// beyond the 20-bar swing extreme, target at 0.72R (M-config: tight target =
+// high hit-rate). Every rule below is the long rule reflected; a SHORT ends up
+// with stop > entry > target, targetPct < 0, stopPct > 0.
 // Returns null to SKIP this cycle if the live fill looks bad (backfill retries).
 async function issueAlert(a) {
-  const atr = a.atr || (a.entry - a.stop) / 1.5;
+  const side = a.side === "SHORT" ? "SHORT" : "LONG";
+  const dir = side === "SHORT" ? -1 : 1;
+  const atr = a.atr || Math.abs(a.entry - a.stop) / 1.5;
   const px = currentPrice(a.symbol) || a.price;
-  // fill-validity: skip if price popped since the scan, slipped below the last
-  // completed bar, or below the recent swing low (would open straight into weakness)
-  if (px > a.price + 0.4 * atr || px < a.prevClose || px < a.recentLow) return null;
 
-  // pullback-shifted entry: cap any chase at +0.25 ATR, then sit 0.25 ATR below —
-  // makes the live "now" start at/above entry far more often (same R:R).
-  const entry = +(Math.min(px, a.price + 0.25 * atr) - 0.25 * atr).toFixed(2);
+  // fill-validity: skip if price already ran OUR way since the scan (chasing),
+  // or went AGAINST us past the last completed close / the 20-bar swing extreme
+  // (would open straight into the other side's strength).
+  if (dir > 0) {
+    if (px > a.price + 0.4 * atr || px < a.prevClose || px < a.recentLow) return null;
+  } else {
+    if (px < a.price - 0.4 * atr || px > a.prevClose || px > a.recentHigh) return null;
+  }
 
-  // structure-aware stop (just under the swing low), clamped to 0.8–2.2 ATR risk
-  let stop = Math.min(a.recentLow - 0.25 * atr, entry - 1.5 * atr);
-  if (entry - stop > 2.2 * atr) stop = entry - 2.2 * atr;
-  if (entry - stop < 0.8 * atr) stop = entry - 1.0 * atr;
+  // pullback-shifted entry: cap any chase at 0.25 ATR, then sit 0.25 ATR back
+  // toward the pullback — the live "now" starts on the right side of entry far
+  // more often (same R:R).
+  const entry = dir > 0
+    ? +(Math.min(px, a.price + 0.25 * atr) - 0.25 * atr).toFixed(2)
+    : +(Math.max(px, a.price - 0.25 * atr) + 0.25 * atr).toFixed(2);
+
+  // structure-aware stop just beyond the swing extreme (LOW for a long, HIGH for
+  // a short), clamped to 0.8–2.2 ATR of risk
+  let stop;
+  if (dir > 0) {
+    stop = Math.min(a.recentLow - 0.25 * atr, entry - 1.5 * atr);
+    if (entry - stop > 2.2 * atr) stop = entry - 2.2 * atr;
+    if (entry - stop < 0.8 * atr) stop = entry - 1.0 * atr;
+  } else {
+    stop = Math.max(a.recentHigh + 0.25 * atr, entry + 1.5 * atr);
+    if (stop - entry > 2.2 * atr) stop = entry + 2.2 * atr;
+    if (stop - entry < 0.8 * atr) stop = entry + 1.0 * atr;
+  }
   stop = +stop.toFixed(2);
-  const risk = entry - stop;
-  const target = +(entry + 0.72 * risk).toFixed(2); // M-config: tight target = high hit-rate
+  const risk = dir * (entry - stop);                       // > 0 on both sides
+  const target = +(entry + dir * 0.72 * risk).toFixed(2);  // below entry for a short
 
   const news = a.news !== undefined ? a.news : await analyzeNews(a.symbol).catch(() => null);
 
   return {
     id: ++alertSeq,
     symbol: a.symbol,
+    side,
     timeframe: a.timeframe,
     score: a.finalScore != null ? Math.round(a.finalScore) : a.score,
     rsi: a.rsi, adx: a.adx, relVol: a.relVol, atrPct: a.atrPct,
     reasons: a.reasons,
     entry, target, stop,
+    // signed move from entry on both sides: a short's targetPct is negative, stopPct positive
     targetPct: +(((target - entry) / entry) * 100).toFixed(2),
     stopPct: +(((stop - entry) / entry) * 100).toFixed(2),
-    riskReward: risk > 0 ? +((target - entry) / risk).toFixed(2) : 0.72,
+    riskReward: risk > 0 ? +(Math.abs(target - entry) / risk).toFixed(2) : 0.72,
     news,
     status: "open",
     openedAt: new Date().toISOString(),
     // exit-management tracking
-    atr, stop0: stop, recentLow: a.recentLow, movedBE: false, stopMoves: 0, ticks: 0,
+    atr, stop0: stop, recentLow: a.recentLow, recentHigh: a.recentHigh,
+    movedBE: false, stopMoves: 0, ticks: 0,
   };
 }
 
-// ---- Market regime gate: longs only while SPY is in a healthy uptrend -----
-// (daily close > EMA50 AND EMA20 > EMA50). Cached for 30 minutes.
-let _regime = { ok: true, strong: true, at: 0 };
+// ---- Market regime: SPY vs its daily EMA20/EMA50. DISPLAY ONLY since -----
+// 2026-12-03. It gated longs from 2026-07-09 and shut every alert when SPY fell
+// under EMA50 in November (2–16 symbols still passed tech per scan; 0 issued).
+// Measured over 550d × 44 symbols under the strict rules the gate HURTS:
+// both sides no gate 165 trades / PF 1.30 / +0.087R vs bidirectional gate
+// 70 / PF 1.12 / +0.040R. So it is reported, never applied. Cached 30 minutes.
+let _regime = { ok: false, strong: false, strongDown: false, spy: null, ema20: null, ema50: null, at: 0, checkedAt: 0 };
 async function marketRegime() {
   if (Date.now() - _regime.at < 30 * 60 * 1000) return _regime;
   try {
@@ -681,16 +884,23 @@ async function marketRegime() {
     const closes = candles.map((c) => c.close);
     const e50 = EMA.calculate({ period: 50, values: closes });
     const e20 = EMA.calculate({ period: 20, values: closes });
-    const px = closes[closes.length - 1];
-    const ok = px > e50[e50.length - 1];
-    _regime = { ok, strong: ok && e20[e20.length - 1] > e50[e50.length - 1], at: Date.now() };
+    const px = closes[closes.length - 1], a50 = e50[e50.length - 1], a20 = e20[e20.length - 1];
+    const ok = px > a50;
+    _regime = {
+      ok,
+      strong: ok && a20 > a50,                 // the old long gate
+      strongDown: px < a50 && a20 < a50,       // its mirror, as the short backtest defined it
+      spy: +px.toFixed(2), ema20: +a20.toFixed(2), ema50: +a50.toFixed(2),
+      at: Date.now(), checkedAt: Date.now(),
+    };
   } catch (_) {
     _regime.at = Date.now() - 25 * 60 * 1000; // retry soon, keep last verdict
   }
   return _regime;
 }
 
-// Scan the watchlist, return qualifying setups ranked by score.
+// Scan the watchlist on BOTH sides, return qualifying setups ranked by score.
+// Longs and shorts compete on the same 0–100 score for the same slots.
 async function scanCandidates() {
   const analyses = [];
   const CHUNK = 6;
@@ -700,23 +910,47 @@ async function scanCandidates() {
       batch.map(async (symbol) => {
         try {
           const { candles, timeframe } = await fetchCandles(symbol);
-          return analyze(symbol, candles, timeframe);
-        } catch (_) { return null; }
+          // one Yahoo fetch, two mirrored scorers — no extra network load for the short side
+          return [analyze(symbol, candles, timeframe), analyzeShort(symbol, candles, timeframe)];
+        } catch (_) { return []; }
       })
     );
-    results.forEach((a) => { if (a) analyses.push(a); });
+    results.flat().forEach((a) => { if (a) analyses.push(a); });
   }
-  alertsScanned = analyses.length;
-  // M-config strict entry gate + regime (longs only in a healthy uptrend)
+  alertsScanned = new Set(analyses.map((a) => a.symbol)).size; // symbols, not analyses
+
+  // Regime is DISPLAY ONLY (see marketRegime). Refreshed here so the badge is
+  // current whenever a scan runs; it no longer filters anything.
   const regime = await marketRegime();
-  const strictOK = (a) => a.rsi >= 48 && a.rsi <= 67 && a.adx >= 22 && a.relVol >= 1.3;
-  const ranked = analyses
-    .filter((a) => a.passFilter && a.score >= MIN_SCORE && strictOK(a) && regime.strong)
+
+  // M-config strict entry gate, mirrored. A short's RSI band is the long band
+  // reflected through 50: 100-67 .. 100-48 = 33..52 — exactly how the backtest
+  // mirror applied it. ADX and relVol have no side.
+  const strictOK = (a) => {
+    const [lo, hi] = a.side === "SHORT" ? [33, 52] : [48, 67];
+    return a.rsi >= lo && a.rsi <= hi && a.adx >= 22 && a.relVol >= 1.3;
+  };
+  const techOK = (a) => a.passFilter && a.score >= MIN_SCORE && strictOK(a);
+  const tech = analyses.filter(techOK);
+
+  // One symbol, one side. Both passing at once is near-impossible (the trend
+  // block alone gives >= 10 to one side and 0 to the other), but never rely on
+  // that: keep the higher score; an exact tie is a contradictory read -> neither.
+  const bySym = new Map();
+  for (const a of tech) {
+    const o = bySym.get(a.symbol);
+    if (o === undefined) bySym.set(a.symbol, a);
+    else if (o !== null && a.score > o.score) bySym.set(a.symbol, a);
+    else if (o !== null && a.score === o.score) bySym.set(a.symbol, null);
+  }
+  const ranked = [...bySym.values()].filter(Boolean)
     .sort((a, b) => b.score - a.score)
     .slice(0, 8); // only enrich the top 8 (cheap)
 
-  // Confluence gate: technical + options flow + news must agree. VETO a bullish
-  // setup when options flow OR news is bearish (this is the CAT fix).
+  // Confluence gate, mirrored: options flow and news must not DISAGREE with the
+  // side. Bearish flow/news vetoes a long (the CAT fix); bullish flow/news vetoes
+  // a short. The bonus flips sign with the side: agreeing flow +8 / news +6,
+  // disagreeing -12 / -14 (kept so finalScore stays informative in logs).
   await Promise.all(
     ranked.map(async (a) => {
       const [opt, news] = await Promise.all([
@@ -725,20 +959,29 @@ async function scanCandidates() {
       ]);
       a.options = opt;
       a.news = news;
-      a.veto = (opt && opt.flowDir === "bearish") || (news && news.sentiment === "Bearish");
+      const dir = a.side === "SHORT" ? -1 : 1;
+      const flowSign = opt ? (opt.flowDir === "bullish" ? 1 : opt.flowDir === "bearish" ? -1 : 0) : 0;
+      const newsSign = news ? (news.sentiment === "Bullish" ? 1 : news.sentiment === "Bearish" ? -1 : 0) : 0;
+      a.veto = (flowSign !== 0 && flowSign !== dir) || (newsSign !== 0 && newsSign !== dir);
       let conf = 0;
-      if (opt) conf += opt.flowDir === "bullish" ? 8 : opt.flowDir === "bearish" ? -12 : 0;
-      if (news) conf += news.sentiment === "Bullish" ? 6 : news.sentiment === "Bearish" ? -14 : 0;
+      if (flowSign) conf += flowSign === dir ? 8 : -12;
+      if (newsSign) conf += newsSign === dir ? 6 : -14;
       a.confluence = conf;
       a.finalScore = a.score + conf;
     })
   );
 
-  const passTech = analyses.filter((a) => a.passFilter && a.score >= MIN_SCORE && strictOK(a)).length;
+  const passLong = tech.filter((a) => a.side === "LONG").length;
+  const passShort = tech.length - passLong;
   const out = ranked
     .filter((a) => !a.veto && a.finalScore >= MIN_SCORE) // confluence must keep it at/above the strict gate
     .sort((a, b) => b.finalScore - a.finalScore);
-  console.log(`scan funnel: ${analyses.length} scanned → ${passTech} passed tech gate → top8 vetoed:${ranked.filter((a) => a.veto).length} → ${out.length} issued`);
+  const regimeTag = !regime.checkedAt ? "unchecked" : regime.strong ? "strong-up" : regime.strongDown ? "strong-down" : "mixed";
+  console.log(
+    `scan funnel: ${alertsScanned} scanned → ${tech.length} passed tech gate (L:${passLong} S:${passShort}) → ` +
+    `top8 vetoed:${ranked.filter((a) => a.veto).length} → ${out.length} issued ` +
+    `[${out.map((a) => a.symbol + ":" + a.side[0] + Math.round(a.finalScore)).join(", ")}] · SPY ${regimeTag} (display only)`
+  );
   return out;
 }
 
@@ -751,31 +994,38 @@ function monitorPositions() {
   for (const a of activeAlerts) {
     const px = currentPrice(a.symbol);
     if (px == null) continue;
-    const R = a.entry - a.stop0; // initial risk per share
+    const dir = a.side === "SHORT" ? -1 : 1;
+    const R = dir * (a.entry - a.stop0);   // initial risk per share, > 0 on both sides
+    const favour = dir * (px - a.entry);   // $ the price has moved OUR way
 
-    // M-config: breakeven fast (+0.5R), chandelier-trail from +0.9R (1.0 ATR)
-    if (R > 0 && !a.movedBE && px >= a.entry + 0.4 * R) {
-      a.stop = Math.max(a.stop, +(a.entry + 0.05 * a.atr).toFixed(2));
+    // M-config: breakeven at +0.4R (stop to entry ± 0.05 ATR), chandelier-trail
+    // from +0.9R at 1.0 ATR behind price. A long's stop only ever moves UP, a
+    // short's only ever DOWN — Math.max / Math.min enforce that.
+    if (R > 0 && !a.movedBE && favour >= 0.4 * R) {
+      const be = +(a.entry + dir * 0.05 * a.atr).toFixed(2);
+      a.stop = dir > 0 ? Math.max(a.stop, be) : Math.min(a.stop, be);
       a.movedBE = true; a.stopMoves++;
     }
-    if (R > 0 && px >= a.entry + 0.9 * R) {
-      const trail = +(px - 1.0 * a.atr).toFixed(2);
-      if (trail > a.stop) { a.stop = trail; a.stopMoves++; }
+    if (R > 0 && favour >= 0.9 * R) {
+      const trail = +(px - dir * 1.0 * a.atr).toFixed(2);
+      if (dir > 0 ? trail > a.stop : trail < a.stop) { a.stop = trail; a.stopMoves++; }
     }
 
     let resolved = null;
-    if (px >= a.target) resolved = "target";
-    else if (px <= a.stop) resolved = "stop";
+    const hitTarget = dir > 0 ? px >= a.target : px <= a.target;
+    const hitStop = dir > 0 ? px <= a.stop : px >= a.stop;
+    if (hitTarget) resolved = "target";
+    else if (hitStop) resolved = "stop";
     else {
       a.ticks++;
-      if (a.ticks >= TIME_STOP_TICKS && px < a.entry + 0.5 * R) resolved = "timeout";
+      if (a.ticks >= TIME_STOP_TICKS && favour < 0.5 * R) resolved = "timeout";
     }
     if (!resolved) continue;
 
     a.status = resolved;
     a.closedAt = new Date().toISOString();
     a.closePrice = +px.toFixed(2);
-    a.resultPct = +(((px - a.entry) / a.entry) * 100).toFixed(2);
+    a.resultPct = +(((dir * (px - a.entry)) / a.entry) * 100).toFixed(2); // profit is POSITIVE on both sides
     if (resolved === "timeout") stats.scratches++;
     else if (a.resultPct >= 0) stats.wins++;     // target, or stop after breakeven/trail
     else stats.losses++;
@@ -799,6 +1049,7 @@ async function backfillAlerts() {
   lastBackfillAt = Date.now();
   try {
     const need = MAX_ALERTS - activeAlerts.length;
+    // symbol-level on purpose: an open LONG on X blocks a new SHORT on X and vice versa (one symbol, one side)
     const held = new Set(activeAlerts.map((a) => a.symbol));
     const candidates = (await scanCandidates()).filter((a) => !held.has(a.symbol)).slice(0, need);
     const fresh = (await Promise.all(candidates.map((a) => issueAlert(a).catch(() => null)))).filter(Boolean);
@@ -810,7 +1061,7 @@ async function backfillAlerts() {
       if (pick) bestTrade = { ...pick, at: new Date().toISOString() };
     } else bestTrade = null;
     console.log(
-      `Alerts: ${activeAlerts.length} open [${activeAlerts.map((a) => a.symbol + ":" + a.score).join(", ")}] · W:${stats.wins} L:${stats.losses}`
+      `Alerts: ${activeAlerts.length} open [${activeAlerts.map((a) => a.symbol + ":" + (a.side === "SHORT" ? "S" : "L") + a.score).join(", ")}] · W:${stats.wins} L:${stats.losses}`
     );
   } finally {
     managing = false;
@@ -820,6 +1071,10 @@ async function backfillAlerts() {
 // One management tick: resolve any target/stop hits, then top up empty slots.
 async function manageAlerts() {
   const closed = monitorPositions();
+  // Keep the display-only regime badge fresh even when all 5 slots stay full and
+  // no scan runs for hours. marketRegime() is cached 30 min -> one SPY fetch per
+  // half hour, and it never throws.
+  if (isUsMarketOpen()) marketRegime();
   // Heartbeat: every cycle re-verifies all levels against live ticks while the
   // market is open — the API timestamp should say so (was: only on re-scan,
   // which never fires while all 5 slots stay full, reading as "18h ago").
@@ -828,14 +1083,17 @@ async function manageAlerts() {
   if (closed.length || (needTopUp && Date.now() - lastBackfillAt > BACKFILL_MS)) {
     await backfillAlerts();
   }
-  // F&O radar — pause when the market is closed (clear stale ideas); otherwise
-  // scan every 60s in market hours (+1 warm scan on boot).
-  if (!isUsMarketOpen()) {
-    if (fnoIdeas.length) fnoIdeas = [];
-  } else if (Date.now() - lastFnoScanAt > 60000) {
-    scanFno(); // fire and forget
-  } else if (lastFnoScanAt === 0) {
-    scanFno(); // one warm scan on boot
+  // F&O radar — only when FNO_RADAR=1 (see the F&O Radar section for the load numbers).
+  // Pause when the market is closed (clear stale ideas); otherwise scan every 60s in
+  // market hours (+1 warm scan on boot).
+  if (FNO_RADAR) {
+    if (!isUsMarketOpen()) {
+      if (fnoIdeas.length) fnoIdeas = [];
+    } else if (Date.now() - lastFnoScanAt > 60000) {
+      scanFno(); // fire and forget
+    } else if (lastFnoScanAt === 0) {
+      scanFno(); // one warm scan on boot
+    }
   }
 }
 
@@ -849,14 +1107,29 @@ app.get("/api/alerts", (req, res) => {
     stats,
     closed: closedAlerts.slice(0, 6),
     bestTrade,
+    // display only — see marketRegime(); it has not gated anything since 2026-12-03
+    regime: {
+      ok: _regime.ok,
+      strong: _regime.strong,
+      strongDown: _regime.strongDown,
+      spy: _regime.spy, ema20: _regime.ema20, ema50: _regime.ema50,
+      checkedAt: _regime.checkedAt ? new Date(_regime.checkedAt).toISOString() : null,
+    },
     alerts: activeAlerts,
   });
 });
 
 // ---- F&O Radar: a SEPARATE, bidirectional options engine -------------------
-// Independent of the long-only stock alerts. For each symbol it scores BOTH a
+// Independent of the (now two-sided) stock alerts. For each symbol it scores BOTH a
 // bullish (CALL) and bearish (PUT) case from technicals + options flow, then
 // issues the decisive winner. So bearish names get PUT ideas, not forced calls.
+// OFF by default since 2026-12-03. Measured on the VPS that day: 4,914 radar scans vs
+// 12,333 stock-scan ticks — the radar was the dominant load. Each pass pulls 44 charts
+// + up to 44 options chains (1–2 Yahoo HTTP calls each) every 60s in market hours,
+// ~130 Yahoo requests/min, and re-fetches the same 44 charts the stock scan already
+// fetched. The trader asked for stocks only (long + short). Set FNO_RADAR=1 to re-enable.
+// getOptions() itself stays live: the stock alerts' confluence gate still uses it (top 8 only).
+const FNO_RADAR = process.env.FNO_RADAR === "1";
 let fnoIdeas = [];
 let fnoUpdatedAt = null;
 let fnoScanning = false;
@@ -928,14 +1201,14 @@ async function scanFno() {
   lastFnoScanAt = Date.now();
   try {
     const ideas = [];
-    const heldLong = new Set(activeAlerts.map((a) => a.symbol)); // don't duplicate stock alerts
+    const held = new Set(activeAlerts.map((a) => a.symbol)); // a symbol with an open stock alert (either side) stays out of F&O
     const CHUNK = 6;
     for (let i = 0; i < WATCHLIST.length; i += CHUNK) {
       const batch = WATCHLIST.slice(i, i + CHUNK);
       const res = await Promise.all(
         batch.map(async (sym) => {
           try {
-            if (heldLong.has(sym)) return null; // it's already a long alert — keep F&O separate
+            if (held.has(sym)) return null; // already a stock alert — keep F&O separate
             const { candles } = await fetchCandles(sym);
             const px = candles[candles.length - 1].close;
             const opt = await getOptions(sym, px);
@@ -975,11 +1248,17 @@ async function scanFno() {
 }
 
 app.get("/api/fno", (req, res) => {
+  // Radar off → same keys the legacy page reads (marketOpen, ideas) plus disabled:true,
+  // so public-index.html's loadFno() renders its normal "no ideas" empty state instead of breaking.
+  if (!FNO_RADAR) {
+    return res.json({ updated: null, marketOpen: isUsMarketOpen(), scanned: 0, ideas: [], disabled: true });
+  }
   res.json({
     updated: fnoUpdatedAt,
     marketOpen: isUsMarketOpen(),
     scanned: WATCHLIST.length,
     ideas: fnoIdeas,
+    disabled: false,
   });
 });
 
@@ -991,62 +1270,73 @@ let backtest = null;
 let backtestRunning = false;
 const MAXHOLD = 20; // bars to hold before time-exit
 
-// M-config: strict entries, SPY regime gate, tight target, fast breakeven +
-// chandelier trail, cooldown after a loss — the same management the live
-// engine now runs (found by racing 10 configs on 400d of real history).
+// M-config: strict entries, tight target, fast breakeven + chandelier trail,
+// cooldown after a loss — the same management the live engine runs. Run on BOTH
+// sides with NO regime gate since 2026-12-03 (550d × 44 symbols: both sides
+// no gate 165 trades, win 64.6%, PF 1.30, +0.087R, maxDD 3.0%; the gated version
+// 70 trades, PF 1.12, +0.040R). rsiMin/rsiMax are the LONG band; the short band
+// is derived by reflection through 50 — never add separate short constants.
 const BT = {
   stopATR: 1.8, targetATR: 1.3,
   beTrigR: 0.4, trailTrigR: 0.9, trailATR: 1.0,
   cooldownBars: 5, maxHold: 12,
   rsiMin: 48, rsiMax: 67, adxMin: 22, relVolMin: 1.3,
 };
-function simulateSymbol(symbol, candles, spyOKByDate) {
+// dir = +1 long, -1 short. Everything is in R so the two sides compare. This is
+// the harness's simulate() that produced the numbers above, so /api/backtest
+// measures what the live engine does.
+function simulateSymbol(symbol, candles, dir) {
   const trades = [];
   const MINBARS = 60; // need history before the first signal
+  const side = dir > 0 ? "LONG" : "SHORT";
+  const an = dir > 0 ? analyze : analyzeShort;
+  const rsiLo = dir > 0 ? BT.rsiMin : 100 - BT.rsiMax; // 48 | 33
+  const rsiHi = dir > 0 ? BT.rsiMax : 100 - BT.rsiMin; // 67 | 52
   let open = null;
   let cooldownUntil = -1;
   for (let i = MINBARS; i < candles.length; i++) {
     const bar = candles[i];
-    // manage an open trade (exits start the bar AFTER entry)
+    // manage an open trade (exits start the bar AFTER entry); stop is checked before target
     if (open && i > open.entryIdx) {
       let R = null;
-      if (bar.low <= open.stop) R = (open.stop - open.entry) / open.risk;
-      else if (bar.high >= open.target) R = (open.target - open.entry) / open.risk;
-      else if (i - open.entryIdx >= BT.maxHold) R = (bar.close - open.entry) / open.risk;
+      const hitStop = dir > 0 ? bar.low <= open.stop : bar.high >= open.stop;
+      const hitTgt = dir > 0 ? bar.high >= open.target : bar.low <= open.target;
+      if (hitStop) R = dir * (open.stop - open.entry) / open.risk;
+      else if (hitTgt) R = dir * (open.target - open.entry) / open.risk;
+      else if (i - open.entryIdx >= BT.maxHold) R = dir * (bar.close - open.entry) / open.risk;
       if (R != null) {
-        trades.push({ symbol, entryDate: open.entryDate, outcomeR: R });
+        trades.push({ symbol, side, entryDate: open.entryDate, outcomeR: R });
         if (R < -0.05) cooldownUntil = i + BT.cooldownBars;
         open = null;
       } else {
-        // management takes effect from the NEXT bar (conservative)
-        open.hi = Math.max(open.hi, bar.high);
-        if (!open.movedBE && bar.high >= open.entry + BT.beTrigR * open.risk) {
-          open.stop = Math.max(open.stop, open.entry + 0.02 * open.risk);
+        // management takes effect from the NEXT bar (conservative). ext = the
+        // most favourable extreme so far (highest high / lowest low).
+        open.ext = dir > 0 ? Math.max(open.ext, bar.high) : Math.min(open.ext, bar.low);
+        const favour = dir * (open.ext - open.entry);
+        if (!open.movedBE && favour >= BT.beTrigR * open.risk) {
+          const be = open.entry + dir * 0.02 * open.risk;
+          open.stop = dir > 0 ? Math.max(open.stop, be) : Math.min(open.stop, be);
           open.movedBE = true;
         }
-        if (open.movedBE && bar.high >= open.entry + BT.trailTrigR * open.risk) {
-          const trail = open.hi - BT.trailATR * open.atrEntry;
-          if (trail > open.stop) open.stop = trail;
+        if (open.movedBE && favour >= BT.trailTrigR * open.risk) {
+          const trail = open.ext - dir * BT.trailATR * open.atrEntry;
+          if (dir > 0 ? trail > open.stop : trail < open.stop) open.stop = trail;
         }
       }
     }
     // look for a new signal only when flat (and not in loss-cooldown)
     if (!open && i < candles.length - 1 && i >= cooldownUntil) {
-      const a = analyze(symbol, candles.slice(0, i + 1), "1d");
+      const a = an(symbol, candles.slice(0, i + 1), "1d");
       if (a && a.passFilter && a.score >= MIN_SCORE &&
-          a.rsi >= BT.rsiMin && a.rsi <= BT.rsiMax && a.adx >= BT.adxMin && a.relVol >= BT.relVolMin) {
-        if (spyOKByDate) {
-          const st = spyOKByDate.get(new Date(bar.date).toISOString().slice(0, 10));
-          if (!st || !st.strong) continue;
-        }
-        const atr = (a.entry - a.stop) / 1.5;
+          a.rsi >= rsiLo && a.rsi <= rsiHi && a.adx >= BT.adxMin && a.relVol >= BT.relVolMin) {
+        const atr = a.atr; // the analysis ATR (4 dp), as the harness used — not back-derived from a 2-dp stop
         const next = candles[i + 1];
         const entry = next.open || a.entry;
-        const stop = entry - BT.stopATR * atr;
-        const target = entry + BT.targetATR * atr;
-        const risk = entry - stop;
+        const stop = entry - dir * BT.stopATR * atr;
+        const target = entry + dir * BT.targetATR * atr;
+        const risk = Math.abs(entry - stop);
         if (risk > 0) {
-          open = { entryIdx: i + 1, entryDate: next.date, entry, stop, target, risk, atrEntry: atr, hi: entry, movedBE: false };
+          open = { entryIdx: i + 1, entryDate: next.date, entry, stop, target, risk, atrEntry: atr, ext: entry, movedBE: false };
         }
       }
     }
@@ -1058,21 +1348,30 @@ async function runBacktest() {
   if (backtestRunning) return;
   backtestRunning = true;
   try {
-    // SPY regime map: date -> { ok, strong } (close > EMA50, EMA20 > EMA50)
-    let spyOKByDate = null;
+    // Informational only — the regime GATE is gone. These counts tell the reader
+    // how much of the window was a strong-up vs strong-down tape, i.e. how thin
+    // the short sample is (last run: 303 strong-up / 41 strong-down / 36 mixed of 380).
+    let regimeDays = null;
     try {
       const { candles: spy } = await fetchCandles("SPY", "1d", 650);
       const closes = spy.map((c) => c.close);
       const e50 = EMA.calculate({ period: 50, values: closes });
       const e20 = EMA.calculate({ period: 20, values: closes });
       const p50 = closes.length - e50.length, p20 = closes.length - e20.length;
-      spyOKByDate = new Map();
-      spy.forEach((c, i) => {
+      const days = spy.map((c, i) => {
         const a50 = i >= p50 ? e50[i - p50] : Infinity;
         const a20 = i >= p20 ? e20[i - p20] : -Infinity;
-        spyOKByDate.set(new Date(c.date).toISOString().slice(0, 10), { ok: c.close > a50, strong: c.close > a50 && a20 > a50 });
-      });
+        return c.close > a50 && a20 > a50 ? "up" : (c.close < a50 && a20 < a50 ? "down" : "mixed");
+      }).slice(-Math.round(550 * 252 / 365)); // the same ~380-trading-day window the symbols use
+      regimeDays = {
+        tradingDays: days.length,
+        strongUp: days.filter((d) => d === "up").length,
+        strongDown: days.filter((d) => d === "down").length,
+        mixed: days.filter((d) => d === "mixed").length,
+      };
     } catch (_) {}
+
+    const yieldLoop = () => new Promise((r) => setImmediate(r));
     const all = [];
     const CHUNK = 6;
     for (let i = 0; i < WATCHLIST.length; i += CHUNK) {
@@ -1081,7 +1380,12 @@ async function runBacktest() {
         batch.map(async (sym) => {
           try {
             const { candles } = await fetchCandles(sym, "1d", 550);
-            return simulateSymbol(sym, candles, spyOKByDate);
+            // two independent passes, exactly as measured (see risks: the live engine
+            // additionally forbids holding both sides of one symbol at once)
+            const longs = simulateSymbol(sym, candles, +1);
+            await yieldLoop(); // ~320 analyze() calls per pass are CPU-bound; let /api requests breathe
+            const shorts = simulateSymbol(sym, candles, -1);
+            return [...longs, ...shorts];
           } catch (_) { return []; }
         })
       );
@@ -1090,15 +1394,28 @@ async function runBacktest() {
     if (!all.length) { backtest = { trades: 0, updated: new Date().toISOString() }; return; }
 
     all.sort((a, b) => new Date(a.entryDate) - new Date(b.entryDate));
-    const n = all.length;
-    const winsArr = all.filter((t) => t.outcomeR > 0.05);
-    const scratchArr = all.filter((t) => Math.abs(t.outcomeR) <= 0.05);
-    const lossArr = all.filter((t) => t.outcomeR < -0.05);
-    const grossWin = winsArr.reduce((s, t) => s + t.outcomeR, 0);
-    const grossLoss = -lossArr.reduce((s, t) => s + t.outcomeR, 0);
-    const avgR = all.reduce((s, t) => s + t.outcomeR, 0) / n;
 
-    // equity curve risking 0.5% per trade (defensive sizing)
+    // Per-set stats (whole book, longs, shorts). Win/loss/scratch thresholds unchanged (±0.05R).
+    const statsOf = (arr) => {
+      const n = arr.length;
+      const w = arr.filter((t) => t.outcomeR > 0.05);
+      const l = arr.filter((t) => t.outcomeR < -0.05);
+      const gw = w.reduce((s, t) => s + t.outcomeR, 0);
+      const gl = -l.reduce((s, t) => s + t.outcomeR, 0);
+      return {
+        trades: n,
+        wins: w.length,
+        losses: l.length,
+        scratches: n - w.length - l.length,
+        winRate: (w.length + l.length) ? +((w.length / (w.length + l.length)) * 100).toFixed(1) : 0,
+        profitFactor: gl ? +(gw / gl).toFixed(2) : null,
+        expectancyR: n ? +(arr.reduce((s, t) => s + t.outcomeR, 0) / n).toFixed(3) : 0,
+        avgWinR: +(gw / Math.max(w.length, 1)).toFixed(2),
+        avgLossR: +(gl / Math.max(l.length, 1)).toFixed(2),
+      };
+    };
+
+    // equity curve risking 0.5% per trade (defensive sizing), on the whole book in date order
     const RISK = 0.5;
     let eq = 100, peak = 100, maxDD = 0;
     for (const t of all) {
@@ -1111,27 +1428,24 @@ async function runBacktest() {
     for (const t of all) {
       if (t.outcomeR < -0.05) { cur++; mcl = Math.max(mcl, cur); } else cur = 0;
     }
-    const decided = winsArr.length + lossArr.length;
 
+    const longs = statsOf(all.filter((t) => t.side === "LONG"));
+    const shorts = statsOf(all.filter((t) => t.side === "SHORT"));
     backtest = {
-      trades: n,
-      wins: winsArr.length,
-      losses: lossArr.length,
-      scratches: scratchArr.length,
-      winRate: decided ? +((winsArr.length / decided) * 100).toFixed(1) : 0,
-      profitFactor: grossLoss ? +(grossWin / grossLoss).toFixed(2) : null,
-      expectancyR: +avgR.toFixed(3),
-      avgWinR: +(grossWin / Math.max(winsArr.length, 1)).toFixed(2),
-      avgLossR: +(grossLoss / Math.max(lossArr.length, 1)).toFixed(2),
+      ...statsOf(all),                       // trades, wins, losses, scratches, winRate, profitFactor, expectancyR, avgWinR, avgLossR — same keys as before
       totalReturnPct: +(eq - 100).toFixed(1),
       maxDrawdownPct: +maxDD.toFixed(1),
       maxConsecLosses: mcl,
       riskPerTrade: RISK,
       symbols: WATCHLIST.length,
+      bidirectional: true,
+      regimeGate: false,
+      longs, shorts,
+      regimeDays,
       updated: new Date().toISOString(),
     };
     console.log(
-      `Backtest: ${n} trades, win ${backtest.winRate}%, PF ${backtest.profitFactor}, ` +
+      `Backtest: ${backtest.trades} trades (L ${longs.trades} / S ${shorts.trades}), win ${backtest.winRate}%, PF ${backtest.profitFactor}, ` +
       `expectancy ${backtest.expectancyR}R, maxDD ${backtest.maxDrawdownPct}%, return ${backtest.totalReturnPct}%`
     );
   } finally {
@@ -1286,4 +1600,7 @@ setInterval(runBacktest, 6 * 60 * 60 * 1000);
 const HOST = process.env.HOST || "0.0.0.0";
 app.listen(PORT, HOST, () => {
   console.log(`US Market Alerts running at http://${HOST}:${PORT}`);
+  console.log(FNO_RADAR
+    ? "F&O radar: ON — scanning all " + WATCHLIST.length + " names + options chains every 60s in market hours (FNO_RADAR=1)"
+    : "F&O radar: OFF (default) — stocks only; options fetched just for the top-8 alert confluence gate. Set FNO_RADAR=1 to enable");
 });
