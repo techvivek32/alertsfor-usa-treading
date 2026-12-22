@@ -1603,7 +1603,8 @@ async function runBacktest() {
       riskPerTrade: RISK,
       symbols: WATCHLIST.length,
       bidirectional: true,
-      regimeGate: false,
+      regimeGate: true,                      // per-side SPY gate since 2026-12-22 (simulateSymbol regimeAt)
+      mode: "daily-swing",
       longs, shorts,
       regimeDays,
       updated: new Date().toISOString(),
