@@ -820,6 +820,7 @@ let managing = false;
 // memory only, and nova-mailer remembers the ids it has already emailed.
 let alertSeq = Math.floor(Date.now() / 1000);
 let lastBackfillAt = 0;
+let stateDirty = false;
 
 // Current price: prefer a fresh Finnhub tick, else the Yahoo cache.
 function currentPrice(symbol) {
@@ -829,49 +830,20 @@ function currentPrice(symbol) {
   return c && c.price != null ? c.price : null;
 }
 
-// Build a fresh alert/position from an analysis (either side). Better entry
-// timing (don't chase, shift toward a small pullback), structure-aware stop
-// beyond the 20-bar swing extreme, target at 0.72R (M-config: tight target =
-// high hit-rate). Every rule below is the long rule reflected; a SHORT ends up
-// with stop > entry > target, targetPct < 0, stopPct > 0.
-// Returns null to SKIP this cycle if the live fill looks bad (backfill retries).
+// Build a fresh alert/position from an analysis (either side), with the levels
+// simulateSymbol() uses: enter at the market (the backtest enters at the next
+// session's open), stop BT.stopATR and target BT.targetATR DAILY ATRs away. A SHORT
+// ends up with stop > entry > target, targetPct < 0, stopPct > 0.
 async function issueAlert(a) {
   const side = a.side === "SHORT" ? "SHORT" : "LONG";
   const dir = side === "SHORT" ? -1 : 1;
-  const atr = a.atr || Math.abs(a.entry - a.stop) / 1.5;
+  const atr = a.atr; // daily ATR(14) of the completed bars
   const px = currentPrice(a.symbol) || a.price;
-
-  // fill-validity: skip if price already ran OUR way since the scan (chasing),
-  // or went AGAINST us past the last completed close / the 20-bar swing extreme
-  // (would open straight into the other side's strength).
-  if (dir > 0) {
-    if (px > a.price + 0.4 * atr || px < a.prevClose || px < a.recentLow) return null;
-  } else {
-    if (px < a.price - 0.4 * atr || px > a.prevClose || px > a.recentHigh) return null;
-  }
-
-  // pullback-shifted entry: cap any chase at 0.25 ATR, then sit 0.25 ATR back
-  // toward the pullback — the live "now" starts on the right side of entry far
-  // more often (same R:R).
-  const entry = dir > 0
-    ? +(Math.min(px, a.price + 0.25 * atr) - 0.25 * atr).toFixed(2)
-    : +(Math.max(px, a.price - 0.25 * atr) + 0.25 * atr).toFixed(2);
-
-  // structure-aware stop just beyond the swing extreme (LOW for a long, HIGH for
-  // a short), clamped to 0.8–2.2 ATR of risk
-  let stop;
-  if (dir > 0) {
-    stop = Math.min(a.recentLow - 0.25 * atr, entry - 1.5 * atr);
-    if (entry - stop > 2.2 * atr) stop = entry - 2.2 * atr;
-    if (entry - stop < 0.8 * atr) stop = entry - 1.0 * atr;
-  } else {
-    stop = Math.max(a.recentHigh + 0.25 * atr, entry + 1.5 * atr);
-    if (stop - entry > 2.2 * atr) stop = entry + 2.2 * atr;
-    if (stop - entry < 0.8 * atr) stop = entry + 1.0 * atr;
-  }
-  stop = +stop.toFixed(2);
+  if (!(atr > 0) || !(px > 0)) return null;
+  const entry = +px.toFixed(2);
+  const stop = +(entry - dir * BT.stopATR * atr).toFixed(2);
   const risk = dir * (entry - stop);                       // > 0 on both sides
-  const target = +(entry + dir * 0.72 * risk).toFixed(2);  // below entry for a short
+  const target = +(entry + dir * BT.targetATR * atr).toFixed(2);  // below entry for a short
 
   const news = a.news !== undefined ? a.news : await analyzeNews(a.symbol).catch(() => null);
 
@@ -887,27 +859,96 @@ async function issueAlert(a) {
     // signed move from entry on both sides: a short's targetPct is negative, stopPct positive
     targetPct: +(((target - entry) / entry) * 100).toFixed(2),
     stopPct: +(((stop - entry) / entry) * 100).toFixed(2),
-    riskReward: risk > 0 ? +(Math.abs(target - entry) / risk).toFixed(2) : 0.72,
+    riskReward: risk > 0 ? +(Math.abs(target - entry) / risk).toFixed(2) : +(BT.targetATR / BT.stopATR).toFixed(2),
     news,
     status: "open",
     openedAt: new Date().toISOString(),
     // exit-management tracking
     atr, stop0: stop, recentLow: a.recentLow, recentHigh: a.recentHigh,
     movedBE: false, stopMoves: 0, ticks: 0,
+    ext: entry, entryDay: etDateStr(), holdSessions: BT.maxHold,
   };
 }
 
-// ---- Market regime: SPY vs its daily EMA20/EMA50. DISPLAY ONLY since -----
-// 2026-12-03. It gated longs from 2026-07-09 and shut every alert when SPY fell
-// under EMA50 in November (2–16 symbols still passed tech per scan; 0 issued).
-// Measured over 550d × 44 symbols under the strict rules the gate HURTS:
-// both sides no gate 165 trades / PF 1.30 / +0.087R vs bidirectional gate
-// 70 / PF 1.12 / +0.040R. So it is reported, never applied. Cached 30 minutes.
+// ---- New York calendar + completed daily bars ---------------------------------
+// The live scan reads the same COMPLETED daily bars every backtest used: today's
+// forming bar is dropped, so the signals of a session are those of the previous
+// close, and an alert taken at today's price is the backtest's "enter at the next
+// open". Exchange holidays are not modelled (a holiday counts as a session).
+function etDateStr(d = new Date()) {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
+}
+function etMinutes(d = new Date()) {
+  const p = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", hour12: false }).formatToParts(d);
+  let hh = parseInt((p.find((x) => x.type === "hour") || {}).value, 10); if (hh === 24) hh = 0;
+  return hh * 60 + parseInt((p.find((x) => x.type === "minute") || {}).value, 10);
+}
+// weekdays strictly after `from` up to and including `to` (both YYYY-MM-DD)
+function sessionsBetween(from, to) {
+  let n = 0;
+  const d = new Date(from + "T12:00:00Z"), end = new Date(to + "T12:00:00Z");
+  while (d < end) { d.setUTCDate(d.getUTCDate() + 1); const w = d.getUTCDay(); if (w !== 0 && w !== 6) n++; }
+  return n;
+}
+const _dailyCache = new Map(); // symbol -> { day, candles }
+async function fetchDailyCompleted(symbol) {
+  const today = etDateStr();
+  const hit = _dailyCache.get(symbol);
+  if (hit && hit.day === today) return hit.candles;
+  const { candles } = await fetchCandles(symbol, "1d", 460);
+  const done = candles.filter((b) => etDateStr(new Date(b.date)) < today).slice(-300);
+  if (done.length >= 60) _dailyCache.set(symbol, { day: today, candles: done });
+  return done;
+}
+
+// A losing exit blocks the same symbol + side for BT.cooldownBars sessions, as in
+// simulateSymbol(): there the next signal may come from bar exit+cooldownBars and
+// enters a bar later, i.e. cooldownBars + 1 sessions after the exit.
+let cooldowns = {}; // "SYM|SIDE" -> exit day (YYYY-MM-DD)
+function inCooldown(a) {
+  const d = cooldowns[a.symbol + "|" + a.side];
+  return !!d && sessionsBetween(d, etDateStr()) < BT.cooldownBars + 1;
+}
+
+// Alerts are swing positions held for up to BT.maxHold sessions, so they must
+// survive a pm2 restart or a reboot.
+const STATE_FILE = path.join(__dirname, "state", "alerts.json");
+function saveState() {
+  try {
+    fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
+    const tmp = STATE_FILE + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify({ savedAt: new Date().toISOString(), alertSeq, stats, cooldowns, activeAlerts, closedAlerts }));
+    fs.renameSync(tmp, STATE_FILE);
+  } catch (e) { console.warn("state save failed:", e.message); }
+}
+function loadState() {
+  try {
+    if (!fs.existsSync(STATE_FILE)) return;
+    const j = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+    activeAlerts = Array.isArray(j.activeAlerts) ? j.activeAlerts.filter((a) => a.status === "open") : [];
+    closedAlerts = Array.isArray(j.closedAlerts) ? j.closedAlerts : [];
+    stats = j.stats || stats;
+    cooldowns = j.cooldowns || {};
+    alertSeq = Math.max(alertSeq, j.alertSeq || 0);
+    console.log(`state: restored ${activeAlerts.length} open alerts, ${closedAlerts.length} closed (saved ${j.savedAt})`);
+  } catch (e) { console.warn("state load failed:", e.message); }
+}
+
+// ---- Market regime: SPY vs its daily EMA20/EMA50 on COMPLETED bars. -----------
+// Since 2026-12-22 it GATES alerts per side: a LONG only while SPY is in a strong
+// uptrend (close > EMA50 and EMA20 > EMA50), a SHORT only in the mirror strong
+// downtrend. Over 2014-2026 (44 names, daily, gap-aware fills + 10 bps/side) the
+// yearly walk-forward picked this gate every year from 2021; with it every tested
+// stop/target cell was net positive, without it the live settings had PF 0.89.
+// Unknown regime (SPY fetch failing) = no new alerts. Cached 30 minutes.
+// (Before: it gated longs only from 2026-07-09; display-only 2026-12-03..22, when a
+// 550-day window had suggested the gate hurt — the 12-year run showed the opposite.)
 let _regime = { ok: false, strong: false, strongDown: false, spy: null, ema20: null, ema50: null, at: 0, checkedAt: 0 };
 async function marketRegime() {
   if (Date.now() - _regime.at < 30 * 60 * 1000) return _regime;
   try {
-    const { candles } = await fetchCandles("SPY", "1d", 150);
+    const candles = await fetchDailyCompleted("SPY");
+    if (candles.length < 60) throw new Error("SPY: too few completed daily bars");
     const closes = candles.map((c) => c.close);
     const e50 = EMA.calculate({ period: 50, values: closes });
     const e20 = EMA.calculate({ period: 20, values: closes });
@@ -915,8 +956,8 @@ async function marketRegime() {
     const ok = px > a50;
     _regime = {
       ok,
-      strong: ok && a20 > a50,                 // the old long gate
-      strongDown: px < a50 && a20 < a50,       // its mirror, as the short backtest defined it
+      strong: ok && a20 > a50,                 // LONG gate
+      strongDown: px < a50 && a20 < a50,       // SHORT gate (its mirror)
       spy: +px.toFixed(2), ema20: +a20.toFixed(2), ema50: +a50.toFixed(2),
       at: Date.now(), checkedAt: Date.now(),
     };
@@ -971,6 +1012,12 @@ function confluence(a, opt, news) {
 
 // Scan the watchlist on BOTH sides, return qualifying setups ranked by score.
 // Longs and shorts compete on the same 0–100 score for the same slots.
+// The per-side SPY gate (see marketRegime).
+function regimeAllows(side, regime) {
+  if (!regime || !regime.checkedAt) return false;
+  return side === "SHORT" ? !!regime.strongDown : !!regime.strong;
+}
+
 // opts.held: symbols with an open alert; opts.room: free slots per side. Both only
 // decide who gets enriched — the caller still applies them when issuing.
 async function scanCandidates(opts = {}) {
@@ -983,9 +1030,10 @@ async function scanCandidates(opts = {}) {
     const results = await Promise.all(
       batch.map(async (symbol) => {
         try {
-          const { candles, timeframe } = await fetchCandles(symbol);
-          // one Yahoo fetch, two mirrored scorers — no extra network load for the short side
-          return [analyze(symbol, candles, timeframe), analyzeShort(symbol, candles, timeframe)];
+          // completed daily bars, as backtested; one fetch a day per symbol (cached)
+          const candles = await fetchDailyCompleted(symbol);
+          if (candles.length < 60) return [];
+          return [analyze(symbol, candles, "1d"), analyzeShort(symbol, candles, "1d")];
         } catch (_) { return []; }
       })
     );
@@ -993,8 +1041,7 @@ async function scanCandidates(opts = {}) {
   }
   alertsScanned = new Set(analyses.map((a) => a.symbol)).size; // symbols, not analyses
 
-  // Regime is DISPLAY ONLY (see marketRegime). Refreshed here so the badge is
-  // current whenever a scan runs; it no longer filters anything.
+  // Per-side SPY gate (see marketRegime), refreshed whenever a scan runs.
   const regime = await marketRegime();
 
   // M-config strict entry gate, mirrored. A short's RSI band is the long band
@@ -1006,12 +1053,13 @@ async function scanCandidates(opts = {}) {
   };
   const techOK = (a) => a.passFilter && a.score >= MIN_SCORE && strictOK(a);
   const tech = analyses.filter(techOK);
+  const gated = tech.filter((a) => regimeAllows(a.side, regime) && !inCooldown(a));
 
   // One symbol, one side. Both passing at once is near-impossible (the trend
   // block alone gives >= 10 to one side and 0 to the other), but never rely on
   // that: keep the higher score; an exact tie is a contradictory read -> neither.
   const bySym = new Map();
-  for (const a of tech) {
+  for (const a of gated) {
     const o = bySym.get(a.symbol);
     if (o === undefined) bySym.set(a.symbol, a);
     else if (o !== null && a.score > o.score) bySym.set(a.symbol, a);
@@ -1058,66 +1106,70 @@ async function scanCandidates(opts = {}) {
   const regimeTag = !regime.checkedAt ? "unchecked" : regime.strong ? "strong-up" : regime.strongDown ? "strong-down" : "mixed";
   console.log(
     `scan funnel: ${alertsScanned} scanned → ${tech.length} passed tech gate (L:${passLong} S:${passShort}) → ` +
+    `${gated.length} passed SPY gate + cooldown (L:${gated.filter((a) => a.side === "LONG").length} S:${gated.filter((a) => a.side === "SHORT").length}) → ` +
     `checked ${ranked.length} (L:${ranked.filter((a) => a.side === "LONG").length} S:${ranked.filter((a) => a.side === "SHORT").length}) vetoed:${ranked.filter((a) => a.veto).length}` +
     `${ranked.some((a) => a.veto) ? " (" + ranked.filter((a) => a.veto).map((a) => a.symbol + ":" + a.side[0] + " " + a.vetoWhy).join(", ") + ")" : ""}` +
     ` → ${out.length} issued ` +
-    `[${out.map((a) => a.symbol + ":" + a.side[0] + Math.round(a.finalScore)).join(", ")}] · SPY ${regimeTag} (display only)`
+    `[${out.map((a) => a.symbol + ":" + a.side[0] + Math.round(a.finalScore)).join(", ")}] · SPY ${regimeTag} (gate)`
   );
   return out;
 }
 
-// Manage open positions: move to breakeven, trail winners, and close on
-// target / stop / time-stop. Runs only while the market actually moves.
-const TIME_STOP_TICKS = 1200; // ~5 market hours at one 15s tick each
+// Manage open positions as simulateSymbol() does, on live prices in regular hours:
+// exits are checked first (stop before target), then the breakeven move (+BT.beTrigR R
+// -> stop to entry ± 0.02R) and the trail (BT.trailATR daily ATRs behind the best price
+// since entry, once that price is BT.trailTrigR R in favour). A position still open at
+// the close of its BT.maxHold-th session after entry is closed at the market.
 function monitorPositions() {
   if (!isUsMarketOpen()) return [];
   const closed = [];
+  const today = etDateStr();
+  const nearClose = etMinutes() >= 15 * 60 + 55;
   for (const a of activeAlerts) {
     const px = currentPrice(a.symbol);
     if (px == null) continue;
     const dir = a.side === "SHORT" ? -1 : 1;
     const R = dir * (a.entry - a.stop0);   // initial risk per share, > 0 on both sides
-    const favour = dir * (px - a.entry);   // $ the price has moved OUR way
-
-    // M-config: breakeven at +0.4R (stop to entry ± 0.05 ATR), chandelier-trail
-    // from +0.9R at 1.0 ATR behind price. A long's stop only ever moves UP, a
-    // short's only ever DOWN — Math.max / Math.min enforce that.
-    if (R > 0 && !a.movedBE && favour >= 0.4 * R) {
-      const be = +(a.entry + dir * 0.05 * a.atr).toFixed(2);
-      a.stop = dir > 0 ? Math.max(a.stop, be) : Math.min(a.stop, be);
-      a.movedBE = true; a.stopMoves++;
-    }
-    if (R > 0 && favour >= 0.9 * R) {
-      const trail = +(px - dir * 1.0 * a.atr).toFixed(2);
-      if (dir > 0 ? trail > a.stop : trail < a.stop) { a.stop = trail; a.stopMoves++; }
-    }
+    if (a.ext == null) a.ext = a.entry;
 
     let resolved = null;
-    const hitTarget = dir > 0 ? px >= a.target : px <= a.target;
-    const hitStop = dir > 0 ? px <= a.stop : px >= a.stop;
-    if (hitTarget) resolved = "target";
-    else if (hitStop) resolved = "stop";
-    else {
-      a.ticks++;
-      if (a.ticks >= TIME_STOP_TICKS && favour < 0.5 * R) resolved = "timeout";
-    }
-    if (!resolved) continue;
+    if (dir > 0 ? px <= a.stop : px >= a.stop) resolved = "stop";
+    else if (dir > 0 ? px >= a.target : px <= a.target) resolved = "target";
+    else if (nearClose && sessionsBetween(a.entryDay || today, today) >= BT.maxHold) resolved = "time";
 
+    if (!resolved) {
+      a.ext = dir > 0 ? Math.max(a.ext, px) : Math.min(a.ext, px);
+      const favour = dir * (a.ext - a.entry);
+      if (R > 0 && !a.movedBE && favour >= BT.beTrigR * R) {
+        const be = +(a.entry + dir * 0.02 * R).toFixed(2);
+        a.stop = dir > 0 ? Math.max(a.stop, be) : Math.min(a.stop, be);
+        a.movedBE = true; a.stopMoves++; stateDirty = true;
+      }
+      if (R > 0 && a.movedBE && favour >= BT.trailTrigR * R) {
+        const trail = +(a.ext - dir * BT.trailATR * a.atr).toFixed(2);
+        if (dir > 0 ? trail > a.stop : trail < a.stop) { a.stop = trail; a.stopMoves++; stateDirty = true; }
+      }
+      continue;
+    }
+
+    const rR = R > 0 ? dir * (px - a.entry) / R : 0;
     a.status = resolved;
     a.closedAt = new Date().toISOString();
     a.closePrice = +px.toFixed(2);
     a.resultPct = +(((dir * (px - a.entry)) / a.entry) * 100).toFixed(2); // profit is POSITIVE on both sides
-    if (resolved === "timeout") stats.scratches++;
-    else if (a.resultPct >= 0) stats.wins++;     // target, or stop after breakeven/trail
-    else stats.losses++;
+    a.resultR = +rR.toFixed(2);
+    if (rR > 0.05) stats.wins++;
+    else if (rR < -0.05) { stats.losses++; cooldowns[a.symbol + "|" + a.side] = today; }
+    else stats.scratches++;
     closed.push(a);
   }
   if (closed.length) {
     activeAlerts = activeAlerts.filter((a) => a.status === "open");
     closedAlerts = [...closed, ...closedAlerts].slice(0, 12);
+    stateDirty = true;
     closed.forEach((a) => {
-      const tag = a.status === "target" ? "✅ TARGET" : a.status === "timeout" ? "⏱️ TIMEOUT" : (a.resultPct >= 0 ? "🔒 LOCKED" : "🛑 STOP");
-      console.log(`Alert ${a.symbol} ${tag} @ ${a.closePrice} (${a.resultPct}%)`);
+      const tag = a.status === "target" ? "✅ TARGET" : a.status === "time" ? "⏱️ TIME" : (a.resultR > 0.05 ? "🔒 LOCKED" : a.resultR >= -0.05 ? "➖ SCRATCH" : "🛑 STOP");
+      console.log(`Alert ${a.symbol} ${a.side} ${tag} @ ${a.closePrice} (${a.resultPct}%, ${a.resultR}R)`);
     });
   }
   return closed;
@@ -1145,6 +1197,7 @@ async function backfillAlerts() {
     }
     const fresh = (await Promise.all(candidates.map((a) => issueAlert(a).catch(() => null)))).filter(Boolean);
     activeAlerts.push(...fresh);
+    if (fresh.length) stateDirty = true;
     activeAlerts.sort((a, b) => b.score - a.score);
     alertsUpdatedAt = new Date().toISOString();
     if (activeAlerts.length) {
@@ -1162,6 +1215,7 @@ async function backfillAlerts() {
 // One management tick: resolve any target/stop hits, then top up empty slots.
 async function manageAlerts() {
   const closed = monitorPositions();
+  if (stateDirty) { stateDirty = false; saveState(); }
   // Keep the display-only regime badge fresh even when all slots stay full and
   // no scan runs for hours. marketRegime() is cached 30 min -> one SPY fetch per
   // half hour, and it never throws. Every tick, not only in market hours: new
@@ -1200,11 +1254,14 @@ app.get("/api/alerts", (req, res) => {
     // new alerts are only issued inside this window (see inIssueWindow); open ones are managed all session
     issuing: inIssueWindow(),
     issueWindow: "09:45-15:45 ET",
+    mode: "daily-swing",          // completed daily bars, held up to holdSessions sessions
+    holdSessions: BT.maxHold,
+    regimeGate: { long: "SPY strong uptrend", short: "SPY strong downtrend" },
     maxPerSide: MAX_PER_SIDE,
     stats,
     closed: closedAlerts.slice(0, 6),
     bestTrade,
-    // display only — see marketRegime(); it has not gated anything since 2026-12-03
+    // per-side gate: LONG needs strong (uptrend), SHORT needs strongDown — see marketRegime()
     regime: {
       ok: _regime.ok,
       strong: _regime.strong,
@@ -1374,7 +1431,11 @@ const MAXHOLD = 20; // bars to hold before time-exit
 // 70 trades, PF 1.12, +0.040R). rsiMin/rsiMax are the LONG band; the short band
 // is derived by reflection through 50 — never add separate short constants.
 const BT = {
-  stopATR: 1.8, targetATR: 1.3,
+  // 2026-12-22: stop 1.25x and target 1.4x the M-config (1.8 / 1.3). Chosen by a yearly
+  // walk-forward over 2014-2026 with gap-aware fills and 10 bps/side (btwf.cjs): with the
+  // per-side SPY gate every stop 75-175% x target 80-160% cell was net positive, the 125%
+  // stop row was the best, and 140% is the middle of the 120-160% target plateau.
+  stopATR: 2.25, targetATR: 1.82,
   beTrigR: 0.4, trailTrigR: 0.9, trailATR: 1.0,
   cooldownBars: 5, maxHold: 12,
   rsiMin: 48, rsiMax: 67, adxMin: 22, relVolMin: 1.3,
@@ -1382,7 +1443,10 @@ const BT = {
 // dir = +1 long, -1 short. Everything is in R so the two sides compare. This is
 // the harness's simulate() that produced the numbers above, so /api/backtest
 // measures what the live engine does.
-function simulateSymbol(symbol, candles, dir) {
+// regimeAt: Map(YYYY-MM-DD -> "up" | "down" | "mixed") of SPY on the signal bar; a LONG
+// needs "up", a SHORT "down" (the live per-side gate). No map, no trades.
+function simulateSymbol(symbol, candles, dir, regimeAt) {
+  if (!regimeAt) return [];
   const trades = [];
   const MINBARS = 60; // need history before the first signal
   const side = dir > 0 ? "LONG" : "SHORT";
@@ -1422,7 +1486,8 @@ function simulateSymbol(symbol, candles, dir) {
       }
     }
     // look for a new signal only when flat (and not in loss-cooldown)
-    if (!open && i < candles.length - 1 && i >= cooldownUntil) {
+    if (!open && i < candles.length - 1 && i >= cooldownUntil &&
+        regimeAt.get(new Date(bar.date).toISOString().slice(0, 10)) === (dir > 0 ? "up" : "down")) {
       const a = an(symbol, candles.slice(0, i + 1), "1d");
       if (a && a.passFilter && a.score >= MIN_SCORE &&
           a.rsi >= rsiLo && a.rsi <= rsiHi && a.adx >= BT.adxMin && a.relVol >= BT.relVolMin) {
@@ -1445,12 +1510,12 @@ async function runBacktest() {
   if (backtestRunning) return;
   backtestRunning = true;
   try {
-    // Informational only — the regime GATE is gone. These counts tell the reader
-    // how much of the window was a strong-up vs strong-down tape, i.e. how thin
-    // the short sample is (last run: 303 strong-up / 41 strong-down / 36 mixed of 380).
+    // SPY regime per day: the per-side gate (regimeAt) and the counts of each tape.
+    // 900 days of SPY so EMA50 has converged before the 550-day window starts.
     let regimeDays = null;
+    let regimeAt = null;
     try {
-      const { candles: spy } = await fetchCandles("SPY", "1d", 650);
+      const { candles: spy } = await fetchCandles("SPY", "1d", 900);
       const closes = spy.map((c) => c.close);
       const e50 = EMA.calculate({ period: 50, values: closes });
       const e20 = EMA.calculate({ period: 20, values: closes });
@@ -1459,7 +1524,9 @@ async function runBacktest() {
         const a50 = i >= p50 ? e50[i - p50] : Infinity;
         const a20 = i >= p20 ? e20[i - p20] : -Infinity;
         return c.close > a50 && a20 > a50 ? "up" : (c.close < a50 && a20 < a50 ? "down" : "mixed");
-      }).slice(-Math.round(550 * 252 / 365)); // the same ~380-trading-day window the symbols use
+      });
+      regimeAt = new Map(spy.map((c, i) => [new Date(c.date).toISOString().slice(0, 10), days[i]]));
+      days.splice(0, Math.max(0, days.length - Math.round(550 * 252 / 365))); // the same ~380-trading-day window the symbols use
       regimeDays = {
         tradingDays: days.length,
         strongUp: days.filter((d) => d === "up").length,
@@ -1479,9 +1546,9 @@ async function runBacktest() {
             const { candles } = await fetchCandles(sym, "1d", 550);
             // two independent passes, exactly as measured (see risks: the live engine
             // additionally forbids holding both sides of one symbol at once)
-            const longs = simulateSymbol(sym, candles, +1);
+            const longs = simulateSymbol(sym, candles, +1, regimeAt);
             await yieldLoop(); // ~320 analyze() calls per pass are CPU-bound; let /api requests breathe
-            const shorts = simulateSymbol(sym, candles, -1);
+            const shorts = simulateSymbol(sym, candles, -1, regimeAt);
             return [...longs, ...shorts];
           } catch (_) { return []; }
         })
@@ -1686,6 +1753,7 @@ app.get("/api/quotes", (req, res) => {
 });
 
 // Fill positions on boot, then manage them (resolve hits + top up) every 15s
+loadState();
 manageAlerts();
 setInterval(manageAlerts, MONITOR_MS);
 

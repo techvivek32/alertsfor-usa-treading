@@ -22,7 +22,7 @@ const scanEnd = idx(/^\/\/ Manage open positions/, s);
 if (s < 0 || scanEnd < 0) throw new Error('slice markers missing');
 const block = src.slice(s, scanEnd).join('\n');
 const load = (env) => new Function('env', [
-  'const { WATCHLIST, fetchCandles, analyze, analyzeShort, marketRegime, getOptions, analyzeNews, MIN_SCORE, console } = env;',
+  'const { WATCHLIST, fetchCandles, fetchDailyCompleted, inCooldown, analyze, analyzeShort, marketRegime, getOptions, analyzeNews, MIN_SCORE, console } = env;',
   'let alertsScanned = 0;',
   block,
   'return { confluence, scanCandidates, SHORT_VETO_PCR, SHORT_VETO_NEWS_SCORE };',
@@ -116,10 +116,13 @@ const check = (cond, msg) => { if (!cond) { fails++; console.log('FAIL ' + msg);
     for (const c of cands) bySym[c.symbol] = c;
     const env = {
       WATCHLIST: cands.map((c) => c.symbol),
-      fetchCandles: async () => ({ candles: [], timeframe: '15m' }),
+      fetchCandles: async () => ({ candles: [], timeframe: '1d' }),
+      fetchDailyCompleted: async () => new Array(80).fill({}),
+      inCooldown: () => false,
       analyze: (sym) => (bySym[sym].side === 'LONG' ? { symbol: sym, side: 'LONG', price: 100, passFilter: true, score: bySym[sym].score, rsi: 55, adx: 30, relVol: 2 } : null),
       analyzeShort: (sym) => (bySym[sym].side === 'SHORT' ? { symbol: sym, side: 'SHORT', price: 100, passFilter: true, score: bySym[sym].score, rsi: 45, adx: 30, relVol: 2 } : null),
-      marketRegime: async () => ({ checkedAt: 1, strongDown: true }),
+      // both gates open: these cases test ranking and the veto, not the SPY gate (seattest does)
+      marketRegime: async () => ({ checkedAt: 1, strong: true, strongDown: true }),
       getOptions: async (sym) => op(bySym[sym].pcr),
       analyzeNews: async (sym) => kw(bySym[sym].kw),
       MIN_SCORE: 70,

@@ -37,7 +37,7 @@ function build(nowIso, scanResult, open) {
   };
   const api = new Function('env', [
     'const { Date, scanCandidates, issueAlert, claudeBestTrade, console } = env;',
-    'let managing = false, lastBackfillAt = 0, alertsUpdatedAt = null, bestTrade = null;',
+    'let managing = false, lastBackfillAt = 0, alertsUpdatedAt = null, bestTrade = null, stateDirty = false;',
     'const stats = { wins: 0, losses: 0, scratches: 0 };',
     'const activeAlerts = env.open;',
     maxSrc, clockSrc, backfillSrc,

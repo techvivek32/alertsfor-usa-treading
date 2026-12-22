@@ -26,7 +26,7 @@ class FakeDate extends Date {
   constructor(...a) { if (a.length) super(...a); else super(FIXED); }
   static now() { return FIXED; }
 }
-function build(cands, open) {
+function build(cands, open, regime = { checkedAt: 1, strong: true, strongDown: true }, cooled = []) {
   const by = {};
   for (const c of cands) by[c.symbol] = c;
   const calls = { options: [], issued: [], logs: [] };
@@ -38,10 +38,12 @@ function build(cands, open) {
   const env = {
     Date: FakeDate,
     WATCHLIST: cands.map((c) => c.symbol),
-    fetchCandles: async () => ({ candles: [], timeframe: '15m' }),
+    fetchCandles: async () => ({ candles: [], timeframe: '1d' }),
+    fetchDailyCompleted: async () => new Array(80).fill({}),
+    inCooldown: (a) => cooled.includes(a.symbol + '|' + a.side),
     analyze: (sym) => mk(sym, 'LONG'),
     analyzeShort: (sym) => mk(sym, 'SHORT'),
-    marketRegime: async () => ({ checkedAt: 1, strongDown: true }),
+    marketRegime: async () => regime,
     getOptions: async (sym) => { calls.options.push(sym); return { pcr: 1.0, flowDir: 'neutral' }; },
     analyzeNews: async () => ({ score: 0, sentiment: 'Neutral', engine: 'keyword' }),
     issueAlert: async (a) => { calls.issued.push(a.symbol + ':' + a.side[0]); return { symbol: a.symbol, side: a.side, score: a.score }; },
@@ -51,8 +53,8 @@ function build(cands, open) {
     open: open.map((a) => ({ ...a })),
   };
   const api = new Function('env', [
-    'const { Date, WATCHLIST, fetchCandles, analyze, analyzeShort, marketRegime, getOptions, analyzeNews, issueAlert, claudeBestTrade, MIN_SCORE, console } = env;',
-    'let alertsScanned = 0, managing = false, lastBackfillAt = 0, alertsUpdatedAt = null, bestTrade = null;',
+    'const { Date, WATCHLIST, fetchCandles, fetchDailyCompleted, inCooldown, analyze, analyzeShort, marketRegime, getOptions, analyzeNews, issueAlert, claudeBestTrade, MIN_SCORE, console } = env;',
+    'let alertsScanned = 0, managing = false, lastBackfillAt = 0, alertsUpdatedAt = null, bestTrade = null, stateDirty = false;',
     'const stats = { wins: 0, losses: 0, scratches: 0 };',
     'const activeAlerts = env.open;',
     maxSrc, clockSrc, scanSrc, backfillSrc,
@@ -100,6 +102,24 @@ const longs = (n, top) => Array.from({ length: n }, (_, i) => L('L' + (i + 1), t
   t = build([...shorts(6, 99), ...longs(6, 90)], []);
   const out = await t.api.scanCandidates();
   check(out.filter((a) => a.side === 'SHORT').length === 4 && out.filter((a) => a.side === 'LONG').length === 4, 'no opts: 4 per side returned');
+
+  // ---- the per-side SPY gate (2026-12-22) ----
+  t = build([...shorts(3, 99), ...longs(3, 90)], [], { checkedAt: 1, strong: true, strongDown: false });
+  await t.api.backfillAlerts();
+  check(t.calls.issued.join() === 'L1:L,L2:L,L3:L', 'SPY strong uptrend: longs only (' + t.calls.issued + ')');
+  t = build([...shorts(3, 99), ...longs(3, 90)], [], { checkedAt: 1, strong: false, strongDown: true });
+  await t.api.backfillAlerts();
+  check(t.calls.issued.join() === 'S1:S,S2:S,S3:S', 'SPY strong downtrend: shorts only (' + t.calls.issued + ')');
+  t = build([...shorts(3, 99), ...longs(3, 90)], [], { checkedAt: 1, strong: false, strongDown: false });
+  await t.api.backfillAlerts();
+  check(t.calls.issued.length === 0 && t.calls.options.length === 0, 'SPY mixed: nothing issued, nothing enriched (' + t.calls.issued + ')');
+  t = build([...shorts(3, 99), ...longs(3, 90)], [], { checkedAt: 0, strong: true, strongDown: true });
+  await t.api.backfillAlerts();
+  check(t.calls.issued.length === 0, 'regime unknown: nothing issued (' + t.calls.issued + ')');
+  t = build([...longs(3, 90)], [], { checkedAt: 1, strong: true, strongDown: false }, ['L1|LONG']);
+  await t.api.backfillAlerts();
+  check(t.calls.issued.join() === 'L2:L,L3:L', 'L1 in loss cooldown is skipped (' + t.calls.issued + ')');
+  check(/passed SPY gate \+ cooldown \(L:2 S:0\)/.test(t.calls.logs[0] || ''), 'funnel log shows the gate step: ' + (t.calls.logs[0] || '').slice(0, 160));
 
   console.log(fails ? 'RESULT: ' + fails + ' FAILED' : 'RESULT: all passed');
   process.exit(fails ? 1 : 0);
