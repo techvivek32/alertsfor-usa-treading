@@ -33,7 +33,7 @@ When you open the link, you'll see five simple sections, top to bottom:
 | 📈 **Live Charts** | The 4 major US markets, moving live |
 | 💹 **Live Prices** | A board of top stocks, prices ticking every second |
 | 📊 **Strategy Reality Check** | The honest track record — how this approach has performed |
-| 🔔 **Buy Alerts** | Up to 5 best opportunities, each with buy / sell / exit levels |
+| 🔔 **Stock Alerts** | Up to 6 setups at a time, 3 long (buy) and 3 short (sell), each with entry / target / stop; new ones 9:45 AM – 3:45 PM ET |
 
 Let's walk through each one.
 

@@ -798,7 +798,7 @@ async function analyzeNews(symbol) {
 }
 
 // ---- Alert manager: positions that live until target/stop is hit ----------
-// Issue up to 5 alerts. Each behaves like an open position: it STAYS until the
+// Issue up to MAX_ALERTS alerts (MAX_PER_SIDE per side). Each behaves like an open position: it STAYS until the
 // live price hits its target (win) or stop (loss). Then it's closed, recorded,
 // and the best fresh setup takes its place. No time-based churn.
 const MIN_SCORE = 70;                 // out of 100 — strict M-config (quality over quantity)
@@ -816,7 +816,9 @@ let alertsUpdatedAt = null;
 let alertsScanned = 0;
 let bestTrade = null;
 let managing = false;
-let alertSeq = 0;
+// Seeded from the clock so ids stay unique across restarts: activeAlerts is in
+// memory only, and nova-mailer remembers the ids it has already emailed.
+let alertSeq = Math.floor(Date.now() / 1000);
 let lastBackfillAt = 0;
 
 // Current price: prefer a fresh Finnhub tick, else the Yahoo cache.
@@ -969,7 +971,11 @@ function confluence(a, opt, news) {
 
 // Scan the watchlist on BOTH sides, return qualifying setups ranked by score.
 // Longs and shorts compete on the same 0–100 score for the same slots.
-async function scanCandidates() {
+// opts.held: symbols with an open alert; opts.room: free slots per side. Both only
+// decide who gets enriched — the caller still applies them when issuing.
+async function scanCandidates(opts = {}) {
+  const held = opts.held || new Set();
+  const room = opts.room || { LONG: Infinity, SHORT: Infinity };
   const analyses = [];
   const CHUNK = 6;
   for (let i = 0; i < WATCHLIST.length; i += CHUNK) {
@@ -1011,9 +1017,15 @@ async function scanCandidates() {
     else if (o !== null && a.score > o.score) bySym.set(a.symbol, a);
     else if (o !== null && a.score === o.score) bySym.set(a.symbol, null);
   }
-  const ranked = [...bySym.values()].filter(Boolean)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 8); // only enrich the top 8 (cheap)
+  // Options + news are fetched for at most 4 setups per side (8 in all, as before).
+  // Seats per side, after dropping held symbols and full sides: a plain top 8 let a
+  // run of high-scoring shorts (open ones included) take every seat, so no long
+  // reached the slot cap even with long slots free.
+  const SEATS_PER_SIDE = 4;
+  const eligible = [...bySym.values()].filter(Boolean)
+    .filter((a) => !held.has(a.symbol) && room[a.side === "SHORT" ? "SHORT" : "LONG"] > 0);
+  const seats = (side) => eligible.filter((a) => a.side === side).sort((a, b) => b.score - a.score).slice(0, SEATS_PER_SIDE);
+  const ranked = [...seats("LONG"), ...seats("SHORT")].sort((a, b) => b.score - a.score);
 
   // Confluence gate (see confluence()): bearish flow/news vetoes a long (the CAT
   // fix); only strongly bullish flow/news vetoes a short, because both inputs
@@ -1046,7 +1058,7 @@ async function scanCandidates() {
   const regimeTag = !regime.checkedAt ? "unchecked" : regime.strong ? "strong-up" : regime.strongDown ? "strong-down" : "mixed";
   console.log(
     `scan funnel: ${alertsScanned} scanned → ${tech.length} passed tech gate (L:${passLong} S:${passShort}) → ` +
-    `top8 vetoed:${ranked.filter((a) => a.veto).length}` +
+    `checked ${ranked.length} (L:${ranked.filter((a) => a.side === "LONG").length} S:${ranked.filter((a) => a.side === "SHORT").length}) vetoed:${ranked.filter((a) => a.veto).length}` +
     `${ranked.some((a) => a.veto) ? " (" + ranked.filter((a) => a.veto).map((a) => a.symbol + ":" + a.side[0] + " " + a.vetoWhy).join(", ") + ")" : ""}` +
     ` → ${out.length} issued ` +
     `[${out.map((a) => a.symbol + ":" + a.side[0] + Math.round(a.finalScore)).join(", ")}] · SPY ${regimeTag} (display only)`
@@ -1124,7 +1136,7 @@ async function backfillAlerts() {
     const room = { LONG: MAX_PER_SIDE, SHORT: MAX_PER_SIDE };
     for (const a of activeAlerts) room[a.side === "SHORT" ? "SHORT" : "LONG"]--;
     const candidates = [];
-    for (const a of await scanCandidates()) {
+    for (const a of await scanCandidates({ held, room: { ...room } })) {
       const side = a.side === "SHORT" ? "SHORT" : "LONG";
       if (candidates.length >= need) break;
       if (held.has(a.symbol) || room[side] <= 0) continue;
@@ -1152,8 +1164,10 @@ async function manageAlerts() {
   const closed = monitorPositions();
   // Keep the display-only regime badge fresh even when all slots stay full and
   // no scan runs for hours. marketRegime() is cached 30 min -> one SPY fetch per
-  // half hour, and it never throws.
-  if (isUsMarketOpen()) marketRegime();
+  // half hour, and it never throws. Every tick, not only in market hours: new
+  // alerts (and so scans) only run 9:45-15:45 ET, and a restart outside that
+  // window would otherwise report an unmeasured regime until the next session.
+  marketRegime();
   // Heartbeat: every cycle re-verifies all levels against live ticks while the
   // market is open — the API timestamp should say so (was: only on re-scan,
   // which never fires while all slots stay full, reading as "18h ago").
@@ -1183,6 +1197,10 @@ app.get("/api/alerts", (req, res) => {
     minScore: MIN_SCORE,
     scanned: alertsScanned,
     marketOpen: isUsMarketOpen(),
+    // new alerts are only issued inside this window (see inIssueWindow); open ones are managed all session
+    issuing: inIssueWindow(),
+    issueWindow: "09:45-15:45 ET",
+    maxPerSide: MAX_PER_SIDE,
     stats,
     closed: closedAlerts.slice(0, 6),
     bestTrade,
