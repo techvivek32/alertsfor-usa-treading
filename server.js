@@ -553,7 +553,7 @@ async function analyzeOptions(symbol, refPrice) {
 // Cache options per symbol ~90s. Used by the stock alerts' confluence gate in
 // scanCandidates() (top 8 only → ≤8 symbols × ≤2 Yahoo HTTP calls per backfill, and a
 // backfill runs at most every BACKFILL_MS=120s > 90s TTL, so each is a cold fetch; zero
-// calls while all 5 slots are full) and, only when FNO_RADAR=1, by the F&O radar.
+// calls while all slots are full) and, only when FNO_RADAR=1, by the F&O radar.
 const _optCache = {};
 async function getOptions(symbol, price) {
   const c = _optCache[symbol];
@@ -635,6 +635,27 @@ function isUsMarketOpen() {
     const mins = hh * 60 + parseInt(g("minute"), 10);
     return mins >= 570 && mins < 960; // 9:30 → 16:00 ET
   } catch (_) { return true; }
+}
+
+// NEW alerts are issued only 9:45 → 15:45 ET on weekdays (open alerts are managed
+// all session, as before). Before 9:45 the last completed 15-minute bar is the
+// previous session's, so the score cannot see the opening gap; after 15:45 an alert
+// could not be managed before the close and would carry overnight.
+const ISSUE_FROM_MIN = 9 * 60 + 45;
+const ISSUE_TO_MIN = 15 * 60 + 45;
+function inIssueWindow(d = new Date()) {
+  try {
+    const p = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/New_York", weekday: "short",
+      hour: "2-digit", minute: "2-digit", hour12: false,
+    }).formatToParts(d);
+    const g = (t) => (p.find((x) => x.type === t) || {}).value;
+    const wd = g("weekday");
+    if (wd === "Sat" || wd === "Sun") return false;
+    let hh = parseInt(g("hour"), 10); if (hh === 24) hh = 0;
+    const mins = hh * 60 + parseInt(g("minute"), 10);
+    return mins >= ISSUE_FROM_MIN && mins < ISSUE_TO_MIN;
+  } catch (_) { return isUsMarketOpen(); }
 }
 
 // Router: prefer the FREE Max CLI on your PC; use the PAID API on a server/VPS.
@@ -781,7 +802,11 @@ async function analyzeNews(symbol) {
 // live price hits its target (win) or stop (loss). Then it's closed, recorded,
 // and the best fresh setup takes its place. No time-based churn.
 const MIN_SCORE = 70;                 // out of 100 — strict M-config (quality over quantity)
-const MAX_ALERTS = 5;
+// Up to 3 open alerts per side, 6 in all. Without the per-side cap one side could
+// take every slot: on 2026-12-03 shorts, issued from 07:55 ET, held all 5 slots in
+// the opening minutes, and a long got in only after a short closed.
+const MAX_PER_SIDE = 3;
+const MAX_ALERTS = 2 * MAX_PER_SIDE;
 const MONITOR_MS = 15 * 1000;         // check open positions every 15s
 const BACKFILL_MS = 2 * 60 * 1000;    // when slots stay empty, re-scan at most this often
 let activeAlerts = [];
@@ -1088,14 +1113,24 @@ function monitorPositions() {
 
 // Fill empty slots with the best fresh setups (excluding ones already open).
 async function backfillAlerts() {
-  if (managing || activeAlerts.length >= MAX_ALERTS) return;
+  if (managing || activeAlerts.length >= MAX_ALERTS || !inIssueWindow()) return;
   managing = true;
   lastBackfillAt = Date.now();
   try {
     const need = MAX_ALERTS - activeAlerts.length;
     // symbol-level on purpose: an open LONG on X blocks a new SHORT on X and vice versa (one symbol, one side)
     const held = new Set(activeAlerts.map((a) => a.symbol));
-    const candidates = (await scanCandidates()).filter((a) => !held.has(a.symbol)).slice(0, need);
+    // per-side room: best-scored first, but never more than MAX_PER_SIDE open on one side
+    const room = { LONG: MAX_PER_SIDE, SHORT: MAX_PER_SIDE };
+    for (const a of activeAlerts) room[a.side === "SHORT" ? "SHORT" : "LONG"]--;
+    const candidates = [];
+    for (const a of await scanCandidates()) {
+      const side = a.side === "SHORT" ? "SHORT" : "LONG";
+      if (candidates.length >= need) break;
+      if (held.has(a.symbol) || room[side] <= 0) continue;
+      candidates.push(a);
+      room[side]--;
+    }
     const fresh = (await Promise.all(candidates.map((a) => issueAlert(a).catch(() => null)))).filter(Boolean);
     activeAlerts.push(...fresh);
     activeAlerts.sort((a, b) => b.score - a.score);
@@ -1115,13 +1150,13 @@ async function backfillAlerts() {
 // One management tick: resolve any target/stop hits, then top up empty slots.
 async function manageAlerts() {
   const closed = monitorPositions();
-  // Keep the display-only regime badge fresh even when all 5 slots stay full and
+  // Keep the display-only regime badge fresh even when all slots stay full and
   // no scan runs for hours. marketRegime() is cached 30 min -> one SPY fetch per
   // half hour, and it never throws.
   if (isUsMarketOpen()) marketRegime();
   // Heartbeat: every cycle re-verifies all levels against live ticks while the
   // market is open — the API timestamp should say so (was: only on re-scan,
-  // which never fires while all 5 slots stay full, reading as "18h ago").
+  // which never fires while all slots stay full, reading as "18h ago").
   if (isUsMarketOpen()) alertsUpdatedAt = new Date().toISOString();
   const needTopUp = activeAlerts.length < MAX_ALERTS;
   if (closed.length || (needTopUp && Date.now() - lastBackfillAt > BACKFILL_MS)) {
